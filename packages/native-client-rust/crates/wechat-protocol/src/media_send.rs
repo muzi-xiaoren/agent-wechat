@@ -387,6 +387,49 @@ pub fn file_send_request_with_reservation(
     p::message(&fields)
 }
 /// Build a submission for the uploaded image copies, including an original when present.
+
+/// ALBUM LAB (owner-only experiment). Reads ALBUM_LAB_SPEC (JSON) on every image send.
+/// Identity guard is compiled in from ALBUM_LAB_SELF / ALBUM_LAB_PEER (build-time env); without both
+/// the hook is inert. Only SELF -> PEER, only images whose sha256 the spec allows.
+const LAB_SELF: Option<&str> = option_env!("ALBUM_LAB_SELF");
+const LAB_PEER: Option<&str> = option_env!("ALBUM_LAB_PEER");
+
+fn album_lab_fields(state: &AccountState, destination: &str, image: &UploadedImage) -> Result<Vec<u8>> {
+    let (Some(lab_self), Some(lab_peer)) = (LAB_SELF, LAB_PEER) else { return Ok(Vec::new()) };
+    let Some(path) = std::env::var_os("ALBUM_LAB_SPEC") else { return Ok(Vec::new()) };
+    let Some(original) = image.original.as_ref() else { return Ok(Vec::new()) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let spec: serde_json::Value = serde_json::from_str(&text)?;
+    let hash = original.sha256.as_str();
+    let allowed = spec["allow"].as_array().is_some_and(|a| a.iter().any(|h| h.as_str() == Some(hash)));
+    if !allowed { return Ok(Vec::new()); }
+    ensure!(state.own_username == lab_self && destination == lab_peer, "Album lab identity mismatch");
+    let tag: String = spec["tag"].as_str().unwrap_or("none").chars().take(24).collect();
+    let mut out = Vec::new();
+    let mut n = 0;
+    for field in spec["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let who = field["for"].as_str().unwrap_or("*");
+        if who != "*" && who != hash { continue; }
+        let num = field["num"].as_u64().ok_or_else(|| anyhow::anyhow!("Album lab spec: num"))? as u32;
+        ensure!((10..=14).contains(&num) || num == 26 || (28..=64).contains(&num), "Album lab spec: field not allowed");
+        let encoded = if let Some(s) = field["str"].as_str() {
+            ensure!(s.len() <= 8192, "Album lab spec: too long");
+            p::bytes(num, s.as_bytes())
+        } else if let Some(v) = field["uint"].as_u64() {
+            p::uint(num, v)
+        } else if let Some(h) = field["hex"].as_str() {
+            ensure!(h.len() <= 16384, "Album lab spec: too long");
+            p::bytes(num, &hex::decode(h)?)
+        } else {
+            anyhow::bail!("Album lab spec: kind")
+        };
+        out.extend(encoded);
+        n += 1;
+    }
+    eprintln!("album-lab-spec {tag}: encoding image source fields={n}");
+    Ok(out)
+}
+
 pub fn image_send_request(
     state: &AccountState,
     destination: &str,
@@ -437,6 +480,7 @@ pub fn image_send_request(
         p::uint(7, thumbnail.plaintext_bytes as u64),
         p::bytes(8, &p::buffer(&[])),
         p::uint(9, 3),
+        album_lab_fields(state, destination, image)?,
         p::uint(11, u64::from(image.original.is_some())),
         p::int32(12, 2),
         p::int32(13, 0),
@@ -1252,6 +1296,66 @@ mod tests {
             );
             assert!(local_video_xml(&altered, 4).is_err());
         }
+    }
+
+
+    #[test]
+    fn album_lab_spec_is_guarded_and_data_driven() {
+        use crate::media::MediaDescriptor;
+        let (Some(lab_self), Some(lab_peer)) = (LAB_SELF, LAB_PEER) else { return };
+        let uploaded = |quality, id: &str, size: u32, md5: &str, sha: &str| UploadedMedia {
+            descriptor: MediaDescriptor {
+                file_id: id.into(), aes_key: vec![1; 16], quality,
+                expected_bytes: Some(u64::from(size)), expected_md5: Some(md5.into()),
+                strict_size: true, expires_at: None,
+            },
+            plaintext_bytes: size, md5: md5.into(), sha256: sha.into(),
+            file_name: "synthetic.jpg".into(), width: Some(16), height: Some(12),
+        };
+        let lab_hash = "ab".repeat(32);
+        let image = UploadedImage {
+            original: Some(uploaded(MediaQuality::Original, "o", 90, &"0".repeat(32), &lab_hash)),
+            standard: uploaded(MediaQuality::Standard, "s", 60, &"1".repeat(32), &"0".repeat(64)),
+            thumbnail: uploaded(MediaQuality::Thumbnail, "t", 30, &"2".repeat(32), &"0".repeat(64)),
+        };
+        let mut sender = synthetic_state();
+        sender.own_username = lab_self.into();
+        let plain = image_send_request(&sender, lab_peer, "client", &image).unwrap();
+        assert!(p::data(&p::decode(&plain).unwrap(), 56).is_err());
+        let dir = std::env::temp_dir().join(format!("album-lab-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("spec.json");
+        std::fs::write(&spec, serde_json::json!({
+            "tag": "t1", "allow": [lab_hash],
+            "fields": [
+                {"for": "*", "num": 10, "str": "<msgsource/>"},
+                {"for": "*", "num": 56, "str": "<extcommoninfo/>"},
+                {"for": "*", "num": 58, "uint": 7},
+                {"for": "cd", "num": 55, "str": "skip"},
+                {"for": "*", "num": 44, "hex": "0a00"}
+            ]}).to_string()).unwrap();
+        std::env::set_var("ALBUM_LAB_SPEC", &spec);
+        let raw = image_send_request(&sender, lab_peer, "client", &image).unwrap();
+        let f = p::decode(&raw).unwrap();
+        assert_eq!(p::data(&f, 10).unwrap(), b"<msgsource/>");
+        assert_eq!(p::data(&f, 56).unwrap(), b"<extcommoninfo/>");
+        assert_eq!(p::scalar(&f, 58).unwrap(), 7);
+        assert!(p::data(&f, 55).is_err());
+        for other in ["wxid_other", "123@chatroom", "filehelper"] {
+            assert!(image_send_request(&sender, other, "client", &image).is_err());
+        }
+        assert!(image_send_request(&synthetic_state(), lab_peer, "client", &image).is_err());
+        // forbidden field numbers are rejected
+        std::fs::write(&spec, serde_json::json!({"tag":"t2","allow":[lab_hash],
+            "fields":[{"num": 4, "str": "x"}]}).to_string()).unwrap();
+        assert!(image_send_request(&sender, lab_peer, "client", &image).is_err());
+        // non-allowed hash: untouched
+        std::fs::write(&spec, serde_json::json!({"tag":"t3","allow":["ff"],
+            "fields":[{"num": 56, "str": "x"}]}).to_string()).unwrap();
+        assert_eq!(image_send_request(&sender, lab_peer, "client", &image).unwrap(), plain);
+        assert_eq!(image_send_request(&sender, "wxid_other", "client", &image).unwrap().len() > 0, true);
+        std::env::remove_var("ALBUM_LAB_SPEC");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
