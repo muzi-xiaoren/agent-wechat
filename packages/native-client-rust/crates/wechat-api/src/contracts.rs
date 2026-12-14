@@ -32,8 +32,20 @@ pub struct NativeMentions {
     /// source, for example when `state` is `unknown`.
     pub source: Option<String>,
 }
-/// A saved message as read from the account's profile. It carries only readable fields and never
-/// raw message XML.
+/// A field decoded from the saved profile, as in profiles messages --raw.
+#[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDecodedField {
+    /// Saved text, or null if absent or undecodable.
+    pub text: Option<String>,
+    /// Profile decoder state, including utf8, zstd and null.
+    pub state: String,
+    /// Compression marker stored with the field.
+    #[ts(type = "number | null")]
+    pub compression_flag: Option<i64>,
+}
+
+/// A saved message. Raw fields are omitted by default and for recalled messages or quotes.
 #[derive(Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeMessage {
@@ -97,6 +109,14 @@ pub struct NativeMessage {
     pub created_at: Option<String>,
     /// Which members the message mentions.
     pub mentions: NativeMentions,
+    /// Saved msgsource. May contain private transport metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<NativeDecodedField>,
+    /// Saved message content, which can include private XML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content: Option<NativeDecodedField>,
     /// Fingerprint of the saved profile data this message was read from. It changes whenever the
     /// profile files change, not only when this message changes.
     pub version: String,
@@ -867,6 +887,7 @@ pub fn typescript() -> String {
         wechat_core::call_types::CallMediaSyncMode::decl(),
         wechat_core::call_types::CallMediaCommand::decl(),
         NativeMentions::decl(),
+        NativeDecodedField::decl(),
         NativeQuoteReference::decl(),
         wechat_core::LinkCard::decl(),
         wechat_core::LinkMusic::decl(),

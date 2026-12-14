@@ -152,13 +152,38 @@ impl Core {
         }
         Ok(item)
     }
-    /// Caller holds the account writer or a request-owned profile/control snapshot.
+    /// Explicit raw reads are scoped to one thread, never an account-wide search.
+    pub fn thread_message_page(
+        &self,
+        account: &str,
+        thread: &str,
+        q: &CatalogQuery,
+        raw: bool,
+    ) -> Result<Value> {
+        if raw && (q.search.is_some() || q.thread_kind.is_some()) {
+            bail!(codes::INVALID_REQUEST);
+        }
+        self.catalog_page_inner(account, "messages", Some(thread), q, raw)
+    }
+
     pub fn catalog_page(
         &self,
         account: &str,
         kind: &str,
         subject: Option<&str>,
         q: &CatalogQuery,
+    ) -> Result<Value> {
+        self.catalog_page_inner(account, kind, subject, q, false)
+    }
+
+    /// Caller holds the account writer or a request-owned profile/control snapshot.
+    fn catalog_page_inner(
+        &self,
+        account: &str,
+        kind: &str,
+        subject: Option<&str>,
+        q: &CatalogQuery,
+        raw: bool,
     ) -> Result<Value> {
         if !matches!(
             kind,
@@ -247,7 +272,7 @@ impl Core {
                 message.peer = Some(peers.get(&id).context(codes::INVALID_CURSOR)?.clone());
             }
             for value in
-                self.normalize_recalled_batch(account, messages, own.as_deref(), &reader)?
+                self.normalize_recalled_page(account, messages, own.as_deref(), &reader, true, raw)?
             {
                 let value = value?;
                 encoded_bytes = encoded_bytes.saturating_add(serde_json::to_vec(&value)?.len());
@@ -263,7 +288,7 @@ impl Core {
             // Search still requires every normalized body for matching.
             let message_limit =
                 (kind == "messages" && q.search.is_none() && q.thread_kind.is_none())
-                    .then_some(limit);
+                    .then_some((limit, raw));
             self.catalog_rows(
                 account,
                 kind,
@@ -450,7 +475,7 @@ impl Core {
         subject: Option<&str>,
         reader: &ProfileReader,
         own: Option<&str>,
-        message_limit: Option<usize>,
+        message_limit: Option<(usize, bool)>,
     ) -> Result<Vec<Value>> {
         let mut result = Vec::new();
         let mut cursor = None;
@@ -462,7 +487,7 @@ impl Core {
         } else {
             BTreeMap::new()
         };
-        if let Some(limit) = message_limit {
+        if let Some((limit, raw)) = message_limit {
             let references = reader.message_references(subject, MAX_ITEMS).map_err(|e| {
                 if matches!(e, wechat_profile::ProfileError::ResourceLimit) {
                     anyhow::anyhow!(codes::PAGINATION_CAPACITY_EXCEEDED)
@@ -488,7 +513,7 @@ impl Core {
                     .clone();
             }
             let mut delivered = self
-                .normalize_recalled_batch(account, messages, own, reader)?
+                .normalize_recalled_page(account, messages, own, reader, true, raw)?
                 .map(|message| {
                     let message = message?;
                     Ok((

@@ -286,14 +286,19 @@ impl Core {
         )
     }
     pub fn message(&self, account: &str, id: &str) -> Result<Value> {
+        self.message_with_fields(account, id, false)
+    }
+
+    /// Include saved transport fields only for an explicit online read.
+    pub fn message_with_fields(&self, account: &str, id: &str, raw: bool) -> Result<Value> {
         let reader = self.profile_reader_owned(account)?;
         let own = self.profile_username(account)?;
-        self.normalize_recalled(
-            account,
-            reader.message(&source_message_id(id)?, own.as_deref())?,
-            own.as_deref(),
-            &reader,
-        )
+        let row = reader.message(&source_message_id(id)?, own.as_deref())?;
+        if raw {
+            self.normalize_raw_message(account, row, own.as_deref(), &reader)
+        } else {
+            self.normalize_recalled(account, row, own.as_deref(), &reader)
+        }
     }
     pub(crate) fn image(
         &self,

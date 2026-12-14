@@ -39,6 +39,25 @@ Read your chats from the CLI or the HTTP API. Add `--json` to a `wx` command whe
 
    The table shows the sender, a preview, the time and a short message ID. A note appears below it if history is partial. Add `--json` for full text and IDs.
 
+   To inspect the saved message fields, use a matching CLI and daemon with
+   `--raw`. This prints JSON even without `--json`.
+
+   ```bash
+   wx messages get MESSAGE_ID --raw
+   wx messages list CHAT_ID --limit 5 --raw
+   ```
+
+   These reads require both `read` and `media` scopes. They can expose **private
+   transport metadata**, including attachment keys. Keep the response local.
+   The HTTP equivalents accept `?raw=true` on a single message or a thread's
+   messages. Repeat the flag on each page. Account-wide searches do not support it.
+
+   Each message may include `source` (msgsource) and `content` (for example, image
+   XML). Each has `text`, `state` and `compressionFlag`, as in
+   `wx profiles messages --raw`. Text can be null. The daemon omits both fields for
+   recalled messages and recalled or unresolved quotes. It reads the stored profile
+   without fetching attachments or transmitting any request to WeChat.
+
 </TabItem>
 <TabItem label="HTTP API">
 

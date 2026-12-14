@@ -1669,6 +1669,19 @@ all: boolean | null,
  * source, for example when `state` is `unknown`.
  */
 source: string | null, };
+export type NativeDecodedField = {
+/**
+ * Saved text, or null if absent or undecodable.
+ */
+text: string | null,
+/**
+ * Profile decoder state, including utf8, zstd and null.
+ */
+state: string,
+/**
+ * Compression marker stored with the field.
+ */
+compressionFlag: number | null, };
 export type NativeQuoteReference = {
 /**
  * WeChat's ID of the quoted message, as a string.
@@ -2278,6 +2291,14 @@ createdAt: string | null,
  * Which members the message mentions.
  */
 mentions: NativeMentions,
+/**
+ * Saved msgsource. May contain private transport metadata.
+ */
+source?: NativeDecodedField,
+/**
+ * Saved message content, which can include private XML.
+ */
+content?: NativeDecodedField,
 /**
  * Fingerprint of the saved profile data this message was read from. It changes whenever the
  * profile files change, not only when this message changes.

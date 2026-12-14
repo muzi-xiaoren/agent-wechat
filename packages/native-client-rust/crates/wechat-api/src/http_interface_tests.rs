@@ -89,6 +89,8 @@ payloads! {
     "ContactLookupRequest" => crate::contacts::ContactLookupRequest,
     "EventAckRequest" => crate::EventAckRequest,
     "PageQuery" => crate::PageQuery,
+    "MessageQuery" => crate::message_reads::MessageQuery,
+    "MessagePageQuery" => crate::message_reads::MessagePageQuery,
     "QrQuery" => crate::QrQuery,
     "MediaQuery" => crate::media::MediaQuery,
     "RoomQuery" => crate::groups::RoomQuery,

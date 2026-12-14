@@ -37,6 +37,7 @@ mod feedback;
 mod job_commands;
 use job_commands::{MediaJobAction, MediaJobsCommand, OperationAction};
 mod login;
+mod message_reads;
 mod messages_send_args;
 mod moments_cli;
 mod outcome;
@@ -854,23 +855,9 @@ enum MessageCommand {
         command: MediaJobAction,
     },
     /// List messages in a chat.
-    List {
-        /// Chat ID from wx chats list.
-        thread: String,
-        /// Continue from the next-page cursor of the previous result.
-        #[arg(long)]
-        cursor: Option<String>,
-        /// Return at most this many items.
-        #[arg(long)]
-        limit: Option<usize>,
-    },
+    List(message_reads::List),
     /// Show a message by local ID, optionally qualified by chat.
-    Get {
-        /// Message ID, or the chat ID when a message ID follows.
-        thread_or_id: String,
-        /// Message ID from wx messages list, checked to belong to the chat.
-        id: Option<String>,
-    },
+    Get(message_reads::Get),
     /// Print the Official Account article a message links to, as Markdown. The daemon fetches the page with the account's web session; only mp.weixin.qq.com links are read.
     Article {
         /// Message ID from wx messages list (the id field).

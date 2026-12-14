@@ -122,6 +122,14 @@ request MessageForwardRequest.mode | string, required, values separate|combine |
 request MessageForwardRequest.note | string, nullable | Optional trailing comment message sent after the forwarded message(s).
 request MessageForwardRequest.sourceThreadId | string, nullable | Optional source chat ID guard. When provided, every referenced message must belong to this thread.
 request MessageForwardRequest.title | string, nullable | Optional chat-history title override for `combine` mode. Rejected when `mode` is `separate`.
+request MessagePageQuery | object, rejects unknown fields | MISSING DESCRIPTION
+request MessagePageQuery.cursor | string, nullable | Continue from a previous page.
+request MessagePageQuery.kind | string, nullable | Chat kind filter. Incompatible with raw.
+request MessagePageQuery.limit | integer, nullable, min 0, format uint | Items per page, from 1 to 200.
+request MessagePageQuery.raw | boolean, default false | Include private saved source and content. Requires both read and media scopes.
+request MessagePageQuery.search | string, nullable | Search normalized messages. Incompatible with raw.
+request MessageQuery | object, rejects unknown fields | MISSING DESCRIPTION
+request MessageQuery.raw | boolean, default false | Include private saved source and content. Requires both read and media scopes.
 request MomentCommentBody | object, rejects unknown fields | A comment to post on a Moments post.
 request MomentCommentBody.replyTo | string, nullable | Reply to this comment of the post, by the ID the post's comments give it. Replying to the comment of someone who is not a friend is refused.
 request MomentCommentBody.text | string, required | Comment text.
@@ -1548,7 +1556,7 @@ response NativeMediaTicket | object | Short-lived, multi-use stream ticket bound
 response NativeMediaTicket.expiresAt | string, required | RFC 3339 UTC timestamp when this ticket expires.
 response NativeMediaTicket.ticket | string, required | 64-character lowercase hexadecimal ticket passed in `?ticket=`.
 response NativeMediaTicket.url | string, required | Relative content URL path including `?ticket=<ticket>` and variant or representation.
-response NativeMessage | object | A saved message as read from the account's profile. It carries only readable fields and never raw message XML.
+response NativeMessage | object | A saved message. Raw fields are omitted by default and for recalled messages or quotes.
 response NativeMessage.accountId | string, required | ID of the account the message belongs to.
 response NativeMessage.appMessageType | integer, required, nullable, format int32 | For app messages (type 49), the app subtype, such as 5 link, 6 file, 8 shared sticker, 19 forwarded chat and 57 quote reply. Null for other messages.
 response NativeMessage.body | string, required, nullable | Readable text of the message, such as the text itself or a summary of a link, location or forwarded chat. Null when there is nothing readable, for example for a photo.
@@ -1572,6 +1580,10 @@ response NativeMessage.chatHistory.items[].unavailable | string, nullable, value
 response NativeMessage.chatHistory.items[].url | string, nullable | Address a link item opens, when it is an http or https address. Omitted otherwise.
 response NativeMessage.chatHistory.title | string, required, nullable | Title the sender's client gave the history, such as `Chat history of Alice and Bob`. Null when it has none.
 response NativeMessage.chatHistory.truncated | boolean, required | True when limits left items out: at most 500 items are read across all levels, at most 256 KiB of item text, and at most 1 MiB of XML per level and 2 MiB in all.
+response NativeMessage.content | object, nullable | Saved message content, which can include private XML.
+response NativeMessage.content.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeMessage.content.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeMessage.content.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeMessage.createdAt | string, required, nullable | When the message was created, as an RFC 3339 time. Null when the saved time is missing.
 response NativeMessage.direction | string, required, nullable | `outgoing` when this account sent the message and `incoming` when someone else did. Null for system notices and when it cannot be determined.
 response NativeMessage.id | string, required | Message ID. Pass it back unchanged to routes that take a message ID.
@@ -1715,6 +1727,10 @@ response NativeMessage.recall.recalledAt | string, nullable | When WeChat says t
 response NativeMessage.recall.replacementText | string, nullable | The notice text WeChat saved in place of the message. Omitted or null when there is none.
 response NativeMessage.senderId | string, required, nullable | ID of the sender. Null for system notices and when the sender cannot be determined.
 response NativeMessage.serverId | string, required, nullable | WeChat's own ID for the message, as a string because it can exceed the largest whole number JavaScript holds exactly. Null when the saved message has none.
+response NativeMessage.source | object, nullable | Saved msgsource. May contain private transport metadata.
+response NativeMessage.source.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeMessage.source.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeMessage.source.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeMessage.summary | object, nullable | Structured read-only summary for supported rich message types: contact cards (`42`, `49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted for other messages.
 response NativeMessage.summary.alias | string, nullable, when kind contact_card | Public WeChat alias carried on the card. Omitted when absent.
 response NativeMessage.summary.amountText | string, nullable, when kind transfer | Formatted transfer amount text as stored by WeChat, such as `￥0.01`. Omitted when absent.
@@ -1782,7 +1798,7 @@ response NativeMessagePage.asOfEventCursor | string, required, nullable | Event 
 response NativeMessagePage.coverage | any, required | Which saved databases the read covered, as `partial` (true when some could not be read) and `databases` (each one with its state). It describes local data, not completeness on WeChat's servers.
 response NativeMessagePage.items | array of object, required | The entries on this page, in list order.
 response NativeMessagePage.items[] | object | One entry on a page: the resource itself, or a tombstone when the resource has been removed since the list was first read.
-response NativeMessagePage.items[]<NativeMessage> | object | A saved message as read from the account's profile. It carries only readable fields and never raw message XML.
+response NativeMessagePage.items[]<NativeMessage> | object | A saved message. Raw fields are omitted by default and for recalled messages or quotes.
 response NativeMessagePage.items[]<NativeMessage>.accountId | string, required | ID of the account the message belongs to.
 response NativeMessagePage.items[]<NativeMessage>.appMessageType | integer, required, nullable, format int32 | For app messages (type 49), the app subtype, such as 5 link, 6 file, 8 shared sticker, 19 forwarded chat and 57 quote reply. Null for other messages.
 response NativeMessagePage.items[]<NativeMessage>.body | string, required, nullable | Readable text of the message, such as the text itself or a summary of a link, location or forwarded chat. Null when there is nothing readable, for example for a photo.
@@ -1806,6 +1822,10 @@ response NativeMessagePage.items[]<NativeMessage>.chatHistory.items[].unavailabl
 response NativeMessagePage.items[]<NativeMessage>.chatHistory.items[].url | string, nullable | Address a link item opens, when it is an http or https address. Omitted otherwise.
 response NativeMessagePage.items[]<NativeMessage>.chatHistory.title | string, required, nullable | Title the sender's client gave the history, such as `Chat history of Alice and Bob`. Null when it has none.
 response NativeMessagePage.items[]<NativeMessage>.chatHistory.truncated | boolean, required | True when limits left items out: at most 500 items are read across all levels, at most 256 KiB of item text, and at most 1 MiB of XML per level and 2 MiB in all.
+response NativeMessagePage.items[]<NativeMessage>.content | object, nullable | Saved message content, which can include private XML.
+response NativeMessagePage.items[]<NativeMessage>.content.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeMessagePage.items[]<NativeMessage>.content.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeMessagePage.items[]<NativeMessage>.content.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeMessagePage.items[]<NativeMessage>.createdAt | string, required, nullable | When the message was created, as an RFC 3339 time. Null when the saved time is missing.
 response NativeMessagePage.items[]<NativeMessage>.direction | string, required, nullable | `outgoing` when this account sent the message and `incoming` when someone else did. Null for system notices and when it cannot be determined.
 response NativeMessagePage.items[]<NativeMessage>.id | string, required | Message ID. Pass it back unchanged to routes that take a message ID.
@@ -1949,6 +1969,10 @@ response NativeMessagePage.items[]<NativeMessage>.recall.recalledAt | string, nu
 response NativeMessagePage.items[]<NativeMessage>.recall.replacementText | string, nullable | The notice text WeChat saved in place of the message. Omitted or null when there is none.
 response NativeMessagePage.items[]<NativeMessage>.senderId | string, required, nullable | ID of the sender. Null for system notices and when the sender cannot be determined.
 response NativeMessagePage.items[]<NativeMessage>.serverId | string, required, nullable | WeChat's own ID for the message, as a string because it can exceed the largest whole number JavaScript holds exactly. Null when the saved message has none.
+response NativeMessagePage.items[]<NativeMessage>.source | object, nullable | Saved msgsource. May contain private transport metadata.
+response NativeMessagePage.items[]<NativeMessage>.source.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeMessagePage.items[]<NativeMessage>.source.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeMessagePage.items[]<NativeMessage>.source.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeMessagePage.items[]<NativeMessage>.summary | object, nullable | Structured read-only summary for supported rich message types: contact cards (`42`, `49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted for other messages.
 response NativeMessagePage.items[]<NativeMessage>.summary.alias | string, nullable, when kind contact_card | Public WeChat alias carried on the card. Omitted when absent.
 response NativeMessagePage.items[]<NativeMessage>.summary.amountText | string, nullable, when kind transfer | Formatted transfer amount text as stored by WeChat, such as `￥0.01`. Omitted when absent.
@@ -2316,6 +2340,10 @@ response NativeTransferPage.items[].message.chatHistory.items[].unavailable | st
 response NativeTransferPage.items[].message.chatHistory.items[].url | string, nullable | Address a link item opens, when it is an http or https address. Omitted otherwise.
 response NativeTransferPage.items[].message.chatHistory.title | string, required, nullable | Title the sender's client gave the history, such as `Chat history of Alice and Bob`. Null when it has none.
 response NativeTransferPage.items[].message.chatHistory.truncated | boolean, required | True when limits left items out: at most 500 items are read across all levels, at most 256 KiB of item text, and at most 1 MiB of XML per level and 2 MiB in all.
+response NativeTransferPage.items[].message.content | object, nullable | Saved message content, which can include private XML.
+response NativeTransferPage.items[].message.content.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeTransferPage.items[].message.content.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeTransferPage.items[].message.content.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeTransferPage.items[].message.createdAt | string, required, nullable | When the message was created, as an RFC 3339 time. Null when the saved time is missing.
 response NativeTransferPage.items[].message.direction | string, required, nullable | `outgoing` when this account sent the message and `incoming` when someone else did. Null for system notices and when it cannot be determined.
 response NativeTransferPage.items[].message.id | string, required | Message ID. Pass it back unchanged to routes that take a message ID.
@@ -2459,6 +2487,10 @@ response NativeTransferPage.items[].message.recall.recalledAt | string, nullable
 response NativeTransferPage.items[].message.recall.replacementText | string, nullable | The notice text WeChat saved in place of the message. Omitted or null when there is none.
 response NativeTransferPage.items[].message.senderId | string, required, nullable | ID of the sender. Null for system notices and when the sender cannot be determined.
 response NativeTransferPage.items[].message.serverId | string, required, nullable | WeChat's own ID for the message, as a string because it can exceed the largest whole number JavaScript holds exactly. Null when the saved message has none.
+response NativeTransferPage.items[].message.source | object, nullable | Saved msgsource. May contain private transport metadata.
+response NativeTransferPage.items[].message.source.compressionFlag | integer, required, nullable, format int64 | Compression marker stored with the field.
+response NativeTransferPage.items[].message.source.state | string, required | Profile decoder state, including utf8, zstd and null.
+response NativeTransferPage.items[].message.source.text | string, required, nullable | Saved text, or null if absent or undecodable.
 response NativeTransferPage.items[].message.summary | object, nullable | Structured read-only summary for supported rich message types: contact cards (`42`, `49/50`), passive notices (`49/17`, `49/74`, `49/87`) and group notes (`49/53`). Omitted for other messages.
 response NativeTransferPage.items[].message.summary.alias | string, nullable, when kind contact_card | Public WeChat alias carried on the card. Omitted when absent.
 response NativeTransferPage.items[].message.summary.amountText | string, nullable, when kind transfer | Formatted transfer amount text as stored by WeChat, such as `￥0.01`. Omitted when absent.
@@ -2982,7 +3014,7 @@ route GET /v1/accounts/{a}/media-jobs/{id} | scope varies, response MediaJob, sd
 route GET /v1/accounts/{a}/media/{id} | scope media, response untyped, sdk response MediaAsset | Show one media asset and whether its bytes are available.
 route GET /v1/accounts/{a}/media/{id}/content | scope media, query ContentQuery, response bytes of the asset's media type | Read cached media asset bytes or stream an uncached video (Channels or regular) on demand with Range, If-Range, and If-None-Match support, optional ?download=1 attachment headers, and a short-lived ?ticket= issued by POST /v1/accounts/{a}/media-tickets. Never persists partial bytes; falls back to a complete verified download only if a carrier rejects byte ranges.
 route GET /v1/accounts/{a}/messages | scope read, query PageQuery, response NativeMessagePage, sdk response NativePage<NativeMessage> | Search the saved messages of every chat in the account.
-route GET /v1/accounts/{a}/messages/{id} | scope read, response NativeMessage, sdk response NativeMessage | Show one saved message.
+route GET /v1/accounts/{a}/messages/{id} | scope read, query MessageQuery, response NativeMessage, sdk response NativeMessage | Show one saved message.
 route GET /v1/accounts/{a}/messages/{id}/article | scope read, response MessageArticle, sdk response MessageArticle | Read the Official Account article a saved message links to, as Markdown. The daemon fetches the page with the account's web session and stores nothing.
 route GET /v1/accounts/{a}/messages/{id}/card-avatar | scope media, response image/* | Get the avatar picture for a saved contact-card message, proxying and caching the advertised avatar URL when not stored locally.
 route GET /v1/accounts/{a}/messages/{id}/image | scope media, query MediaQuery, response image/* | Get a saved image message at the requested quality.
@@ -3009,7 +3041,7 @@ route GET /v1/accounts/{a}/sticker-preparations/{id} | scope media, response Med
 route GET /v1/accounts/{a}/storage | scope read, response StorageUsage, sdk response StorageUsage | Report the size of the account's control database and counts of pending, blocked or needs-review work.
 route GET /v1/accounts/{a}/threads | scope read, query PageQuery, response NativeThreadPage, sdk response NativePage<NativeThread> | List the chats, newest activity first.
 route GET /v1/accounts/{a}/threads/{id} | scope read, response NativeThread, sdk response NativeThread | Show one chat.
-route GET /v1/accounts/{a}/threads/{thread}/messages | scope read, query PageQuery, response NativeMessagePage, sdk response NativePage<NativeMessage> | List the saved messages of one chat, newest first.
+route GET /v1/accounts/{a}/threads/{thread}/messages | scope read, query MessagePageQuery, response NativeMessagePage, sdk response NativePage<NativeMessage> | List the saved messages of one chat, newest first.
 route GET /v1/accounts/{a}/transfers | scope read, query NativeTransferQuery, response NativeTransferPage, sdk response NativeTransferPage | List transfers still waiting for their receiver, sent or received, from the saved profile. Each item carries its request message; accept or refuse through that message.
 route GET /v1/status | scope read, response NativeStatus, sdk response NativeStatus | Show the daemon identity, version, data directory and state.
 route GET /v1/tokens | scope owner token, response untyped | List the API tokens that have been issued, without their secret values.

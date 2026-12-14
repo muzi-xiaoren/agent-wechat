@@ -447,31 +447,12 @@ async fn messages(
         }
         MessageCommand::Voice { command } => job_commands::media_job(r, command).await?,
         MessageCommand::Sends { command } => sends(r, command).await?,
-        MessageCommand::List {
-            thread,
-            cursor,
-            limit,
-        } => {
-            let page = r
-                .get(&query(
-                    r.path(&format!("threads/{}/messages", encode(&thread)))?,
-                    &[("cursor", cursor), ("limit", limit.map(|v| v.to_string()))],
-                ))
-                .await?;
-            output.messages(&page)?;
+        MessageCommand::List(args) => {
+            args.run(r, output).await?;
             return Ok(None);
         }
-        MessageCommand::Get { thread_or_id, id } => {
-            let message = r
-                .get(&r.path(&format!(
-                    "messages/{}",
-                    encode(id.as_deref().unwrap_or(&thread_or_id))
-                ))?)
-                .await?;
-            if id.is_some() && message["threadId"] != thread_or_id {
-                bail!("message does not belong to selected thread");
-            }
-            output.message(&message)?;
+        MessageCommand::Get(args) => {
+            args.run(r, output).await?;
             return Ok(None);
         }
         MessageCommand::Article { id } => {

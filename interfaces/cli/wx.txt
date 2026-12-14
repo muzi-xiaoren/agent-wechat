@@ -706,11 +706,13 @@ wx messages forward --wait | takes <SECONDS>, default 30 | Seconds to wait for c
 wx messages forward <MESSAGE_ID> | position 2, required, repeatable | One or more opaque local message IDs from wx messages list (up to 100)
 wx messages forward <TO_CHAT> | position 1, required | Destination chat ID from wx chats list
 wx messages get | - | Show a message by local ID, optionally qualified by chat
+wx messages get --raw | switch | Include saved source and content as JSON. May contain private transport metadata. Requires read and media scopes
 wx messages get <ID> | position 2 | Message ID from wx messages list, checked to belong to the chat
 wx messages get <THREAD_OR_ID> | position 1, required | Message ID, or the chat ID when a message ID follows
 wx messages list | - | List messages in a chat
 wx messages list --cursor | takes <CURSOR> | Continue from the next-page cursor of the previous result
 wx messages list --limit | takes <LIMIT> | Return at most this many items
+wx messages list --raw | switch | Include saved source and content as JSON. May contain private transport metadata. Requires read and media scopes
 wx messages list <THREAD> | position 1, required | Chat ID from wx chats list
 wx messages media | - | Retrieve a message attachment or report its availability
 wx messages media --cached-only | switch | Use only a copy the daemon has already saved; never start a download

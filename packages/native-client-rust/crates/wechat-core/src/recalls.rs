@@ -16,6 +16,19 @@ pub(crate) struct IncomingRecall {
     pub replacement_text: Option<String>,
 }
 
+// An unparseable reference cannot be checked against the recall journal.
+// Do not expose its embedded copy even if the enclosing row is still present.
+fn unresolved_reference(message: &wechat_profile::Message) -> bool {
+    message
+        .content
+        .text
+        .as_deref()
+        .is_some_and(|text| text.contains("<refermsg"))
+        && crate::quotes::message_app(message)
+            .and_then(|app| app.reference)
+            .is_none()
+}
+
 fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::Node<'a, 'i>> {
     let mut found = node
         .children()
@@ -694,7 +707,19 @@ impl Core {
         reader: &wechat_profile::ProfileReader,
     ) -> Result<Value> {
         self.normalize_recalled_with_quote_status(
-            account, msg, own, reader, None, None, false, true,
+            account, msg, own, reader, None, None, false, true, false,
+        )
+    }
+
+    pub(crate) fn normalize_raw_message(
+        &self,
+        account: &str,
+        msg: wechat_profile::Message,
+        own: Option<&str>,
+        reader: &ProfileReader,
+    ) -> Result<Value> {
+        self.normalize_recalled_with_quote_status(
+            account, msg, own, reader, None, None, false, true, true,
         )
     }
 
@@ -705,7 +730,7 @@ impl Core {
         own: Option<&'a str>,
         reader: &'a wechat_profile::ProfileReader,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
-        self.normalize_recalled_page(account, messages, own, reader, true)
+        self.normalize_recalled_page(account, messages, own, reader, true, false)
     }
 
     pub(crate) fn normalize_thread_previews<'a>(
@@ -717,16 +742,17 @@ impl Core {
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
         // A sidebar shows the reply's text, without the quoted target. Avoid
         // reading those targets while preserving recall handling for each row.
-        self.normalize_recalled_page(account, messages, own, reader, false)
+        self.normalize_recalled_page(account, messages, own, reader, false, false)
     }
 
-    fn normalize_recalled_page<'a>(
+    pub(crate) fn normalize_recalled_page<'a>(
         &'a self,
         account: &'a str,
         messages: Vec<wechat_profile::Message>,
         own: Option<&'a str>,
         reader: &'a wechat_profile::ProfileReader,
         enrich_quotes: bool,
+        raw: bool,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
         ensure!(messages.len() <= 200, codes::INVALID_RECALL_QUERY);
         let current: Vec<_> = messages
@@ -793,6 +819,7 @@ impl Core {
                 Some(&payments),
                 marker_absent,
                 false,
+                raw,
             )
         }))
     }
@@ -808,6 +835,7 @@ impl Core {
         payments: Option<&crate::payments::PaymentStatuses>,
         marker_absent: bool,
         include_card_recipient_ref: bool,
+        raw: bool,
     ) -> Result<Value> {
         let recalled = if marker_absent {
             None
@@ -848,7 +876,15 @@ impl Core {
         };
         let enrich = (recalled.is_none() && crate::message_enrichment::needs_enrichment(&msg))
             .then(|| msg.clone());
+        // Use the very same decoded fields as offline profiles. Never return the
+        // underlying row or restore a cleared message through its quoted XML.
+        let saved = (raw && recalled.is_none() && !quoted_recalled && !unresolved_reference(&msg))
+            .then(|| (json!(msg.source), json!(msg.content)));
         let mut value = crate::profile::normalized_message(account, msg, own, reader.generation())?;
+        if let Some((source, content)) = saved {
+            value["source"] = source;
+            value["content"] = content;
+        }
         if let Some(original) = enrich {
             crate::payments::add_saved_status(reader, payments, &original, &mut value);
             let card_ref = include_card_recipient_ref;
@@ -980,7 +1016,7 @@ mod summary_recall_tests {
 
         let card = make_message("501", 42, "<msg username='wxid_card' nickname='Alice'/>");
         let recalled = core
-            .normalize_recalled("acct", card, Some("self"), &reader)
+            .normalize_recalled("acct", card.clone(), Some("self"), &reader)
             .unwrap();
         assert_eq!(recalled["body"], RECALLED_BODY);
         assert!(recalled.get("summary").is_none());
@@ -990,6 +1026,22 @@ mod summary_recall_tests {
             49,
             "<msg><appmsg><type>57</type><title>Nice</title><refermsg><type>42</type><svrid>501</svrid><fromusr>peer</fromusr><content>&lt;msg username=&quot;wxid_card&quot; nickname=&quot;Alice&quot;/&gt;</content></refermsg></appmsg></msg>",
         );
+        let malformed = make_message("504",49,"<msg><appmsg><type>57</type><refermsg><svrid>501</svrid><content>private</content></refermsg></appmsg></msg>");
+        for original in [card, quote.clone(), malformed] {
+            let single = core
+                .normalize_raw_message("acct", original.clone(), Some("self"), &reader)
+                .unwrap();
+            let batch = core
+                .normalize_recalled_page("acct", vec![original], Some("self"), &reader, true, true)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            for value in [single, batch] {
+                assert!(value.get("content").is_none());
+                assert!(value.get("source").is_none());
+            }
+        }
         let with_recalled_quote = core
             .normalize_recalled("acct", quote, Some("self"), &reader)
             .unwrap();

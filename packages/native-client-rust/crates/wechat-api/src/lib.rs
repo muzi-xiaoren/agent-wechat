@@ -24,6 +24,7 @@ mod http_route_table;
 mod http_route_types;
 mod media;
 mod media_tickets;
+mod message_reads;
 mod moments;
 mod read_state;
 mod red_packets;
@@ -656,26 +657,6 @@ async fn schema(
             .map_err(ApiError::from)?,
     ))
 }
-async fn messages(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, thread)): Path<(String, String)>,
-    Query(q): Query<PageQuery>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "read")?;
-    let q = q.catalog()?;
-    let (value, timing) = app
-        .core
-        .read_timed(&a.clone(), move |core| {
-            core.catalog_page(&a, "messages", Some(&thread), &q)
-        })
-        .await
-        .map_err(ApiError::from)?;
-    Ok(timed_response(
-        checked::<contracts::NativePage<contracts::NativeMessage>>(value)?,
-        timing,
-    ))
-}
 async fn archive_messages(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -689,19 +670,6 @@ async fn archive_messages(
             .read(&a.clone(), move |core| {
                 core.catalog_page(&a, "messages", None, &q)
             })
-            .await
-            .map_err(ApiError::from)?,
-    )
-}
-async fn message(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    checked::<contracts::NativeMessage>(
-        app.core
-            .read(&a.clone(), move |core| core.message(&a, &id))
             .await
             .map_err(ApiError::from)?,
     )
@@ -964,9 +932,15 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/accounts/{a}/sync", post(sync))
         .api_route("/v1/accounts/{a}/threads", get(threads))
         .api_route("/v1/accounts/{a}/contacts", get(contacts::list))
-        .api_route("/v1/accounts/{a}/threads/{thread}/messages", get(messages))
+        .api_route(
+            "/v1/accounts/{a}/threads/{thread}/messages",
+            get(message_reads::messages),
+        )
         .api_route("/v1/accounts/{a}/messages", get(archive_messages))
-        .api_route("/v1/accounts/{a}/messages/{id}", get(message))
+        .api_route(
+            "/v1/accounts/{a}/messages/{id}",
+            get(message_reads::message),
+        )
         .api_route("/v1/accounts/{a}/avatars/{id}", get(contacts::avatar))
         .api_route(
             "/v1/accounts/{a}/messages/{id}/card-avatar",
