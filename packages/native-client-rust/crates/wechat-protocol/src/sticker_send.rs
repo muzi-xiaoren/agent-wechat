@@ -3,7 +3,7 @@ use crate::{protobuf as p, AccountState};
 use anyhow::{ensure, Context, Result};
 
 /// Maximum native byte continuation; the initial probe has a present empty buffer.
-pub const STICKER_SEND_CHUNK: usize = 8192;
+pub const STICKER_SEND_CHUNK: usize = 32 * 1024;
 /// Official CGI 175 (`sendemoji`) and `<emoji type="...">` format code derived
 /// from verified sticker bytes: PNG is `1`, JPEG is `5`, and GIF, WXGF or any
 /// other fallback is `2`.
@@ -178,8 +178,36 @@ mod tests {
         }
     }
     #[test]
+    fn continuations_start_at_the_acknowledged_offset_and_stop_at_the_tail() {
+        let source: Vec<u8> = (0..65539).map(|i| (i % 251) as u8).collect();
+        for (offset, expected) in [(0, 32768), (8192, 32768), (32768, 32768), (65536, 3)] {
+            let chunk = StickerSendChunk {
+                id: "900150983cd24fb0d6963f7d28e17f72",
+                recipient: "peer",
+                client_id: "intent-1",
+                source: &source,
+                offset: offset as u32,
+                probe: false,
+            };
+            let encoded = sticker_send_body(b"base", &chunk).unwrap();
+            let outer = p::decode(&encoded).unwrap();
+            let item = p::decode(p::data(&outer, 3).unwrap()).unwrap();
+            assert_eq!(p::scalar(&item, 2).unwrap(), offset as u64);
+            assert_eq!(p::scalar(&item, 3).unwrap(), source.len() as u64);
+            let buffer = p::decode(p::data(&item, 4).unwrap()).unwrap();
+            assert_eq!(p::scalar(&buffer, 1).unwrap(), expected as u64);
+            assert_eq!(
+                p::data(&buffer, 2).unwrap(),
+                &source[offset..offset + expected]
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_progress_is_not_acceptance_and_ranges_cannot_fast_forward() {
-        let source = vec![b'a'; 8193];
+        let source = vec![b'a'; STICKER_SEND_CHUNK + 1];
+        let total = source.len() as u64;
+        let end = STICKER_SEND_CHUNK as u64;
         let mut chunk = StickerSendChunk {
             id: "b7652d9bca37038c342cc0c492dd70f9",
             recipient: "peer",
@@ -197,7 +225,7 @@ mod tests {
                     &p::message(&[
                         p::int32(1, 0),
                         p::uint(2, next),
-                        p::uint(3, 8193),
+                        p::uint(3, total),
                         p::bytes(4, chunk.id.as_bytes()),
                         p::uint(5, 1),
                         p::uint(6, server),
@@ -214,17 +242,22 @@ mod tests {
             0
         );
         chunk.probe = false;
-        assert!(decode_sticker_send_acknowledgement(&reply(8193, 42), &chunk).is_err());
+        assert!(decode_sticker_send_acknowledgement(&reply(total, 42), &chunk).is_err());
         assert_eq!(
-            decode_sticker_send_acknowledgement(&reply(8192, 42), &chunk)
+            decode_sticker_send_acknowledgement(&reply(end, 42), &chunk)
                 .unwrap()
                 .next_offset,
-            8192
+            end as u32
         );
-        chunk.offset = 8192;
-        assert!(decode_sticker_send_acknowledgement(&reply(8193, 0), &chunk).is_err());
+        // A partial acknowledgement advances only to the accepted offset.
+        let partial = decode_sticker_send_acknowledgement(&reply(8192, 0), &chunk).unwrap();
+        assert_eq!(partial.next_offset, 8192);
+        chunk.offset = partial.next_offset;
+        assert!(decode_sticker_send_acknowledgement(&reply(8192, 0), &chunk).is_err());
+        chunk.offset = end as u32;
+        assert!(decode_sticker_send_acknowledgement(&reply(total, 0), &chunk).is_err());
         assert_eq!(
-            decode_sticker_send_acknowledgement(&reply(8193, u64::MAX), &chunk)
+            decode_sticker_send_acknowledgement(&reply(total, u64::MAX), &chunk)
                 .unwrap()
                 .server_id
                 .as_deref(),
