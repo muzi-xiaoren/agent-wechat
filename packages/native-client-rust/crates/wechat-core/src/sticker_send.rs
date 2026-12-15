@@ -24,6 +24,25 @@ struct StickerSendPlan {
     replies: Vec<Vec<u8>>,
     server_id: Option<String>,
 }
+// Emit only byte offsets and timing for the two selected test transfers.
+fn record_trial(plan: &StickerSendPlan) -> Option<&'static str> {
+    let split = option_env!("WX_STICKER_SPLIT_SHA256");
+    let large = option_env!("WX_STICKER_128_SHA256");
+    if split.is_none() && large.is_none() {
+        return None;
+    }
+    let peer = &plan.request.thread_id;
+    if !peer.starts_with("wxid_") || peer.ends_with("@chatroom") {
+        return None;
+    }
+    let id = digest(format!("{peer}\n{}", plan.content_id.to_ascii_lowercase()).as_bytes());
+    match (split == Some(&id), large == Some(&id)) {
+        (true, false) => Some("split"),
+        (false, true) => Some("large"),
+        _ => None,
+    }
+}
+
 impl Core {
     /// Send verified GIF, PNG, JPEG or WXGF sticker bytes in their original format.
     /// Acquire the canonical Saved original when no supported cached bytes exist.
@@ -271,6 +290,7 @@ impl Core {
         }
         self.write_sticker_message_cache(account, id, &plan, &bytes)?;
         let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
+        let trial = record_trial(&plan);
         while plan.server_id.is_none() {
             self.phase_media(account, id, "submitting")?;
             plan.submitted = true;
@@ -284,9 +304,16 @@ impl Core {
                 probe: plan.probe,
             };
             let mut state = self.resume_media_state(account, id, &plan.fence)?;
-            let raw = permit.transfer(self, account, || {
-                self.submit_sticker_chunk(account, &mut state, &chunk, &shared)
-            })?;
+            let started = trial.map(|_| std::time::Instant::now());
+            let Some(raw) = permit.transfer(self, account, || {
+                self.submit_sticker_chunk(account, &mut state, &chunk, &shared, trial.is_some())
+            })?
+            else {
+                // The mailbox never started the piece. Never clear a started transfer.
+                plan.submitted = false;
+                self.save_sticker_send_plan(account, id, &plan)?;
+                bail!(codes::TRANSPORT_UNAVAILABLE);
+            };
             ensure!(
                 raw.len() <= 65536 && plan.replies.len() < 2050,
                 codes::STICKER_RECEIPT_LIMIT
@@ -312,6 +339,17 @@ impl Core {
             }
             let ack = wire::decode_sticker_send_acknowledgement(&raw, &chunk)?;
             self.resume_media_state(account, id, &plan.fence)?;
+            if let (Some(mode), Some(start)) = (trial, started) {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "sticker_records mode={mode} probe={} offset={} next={} elapsed_ms={}",
+                    plan.probe,
+                    plan.offset,
+                    ack.next_offset,
+                    start.elapsed().as_millis()
+                );
+            }
             plan.offset = ack.next_offset;
             plan.probe = false;
             if plan.offset as usize == bytes.len() {
@@ -333,7 +371,8 @@ impl Core {
         state: &mut wechat_protocol::AccountState,
         chunk: &wire::StickerSendChunk<'_>,
         source: &Arc<[u8]>,
-    ) -> Result<Vec<u8>> {
+        require_long_link: bool,
+    ) -> Result<Option<Vec<u8>>> {
         if let Some(mailbox) = self.long_link(account) {
             let piece = crate::long_link::LongLinkStickerChunk {
                 id: chunk.id.to_owned(),
@@ -350,12 +389,16 @@ impl Core {
                         *state = accepted;
                     }
                 }
-                return result;
+                return result.map(Some);
             }
+        }
+        if require_long_link {
+            return Ok(None);
         }
         self.native_request(account, state, async |ctx| {
             ctx.send_sticker_chunk_raw(chunk).await
         })
+        .map(Some)
     }
     fn finish_sticker_send(&self, account: &str, id: &str, plan: &StickerSendPlan) -> Result<()> {
         let (bytes, sticker) = self.sticker_send_bytes(account, plan)?;
@@ -625,6 +668,25 @@ mod tests {
     const GIF: &[u8] = include_bytes!("../../wechat-simulator/fixtures/sticker.gif");
     const JPEG: &[u8] = include_bytes!("../../wechat-media/tests/fixtures/progressive.jpg");
     const WXGF: &[u8] = include_bytes!("../../wechat-media/tests/fixtures/static.wxgf");
+
+    #[tokio::test]
+    async fn selected_sticker_without_a_long_link_never_starts_a_short_request() {
+        let (_dir, core) = crate::media::storage_tests::profile_core();
+        let mut state = crate::runtime::tests::state();
+        let source: Arc<[u8]> = Arc::from(GIF);
+        let chunk = wire::StickerSendChunk {
+            id: "900150983cd24fb0d6963f7d28e17f72",
+            recipient: "wxid_fixture",
+            client_id: "intent-1",
+            source: &source,
+            offset: 0,
+            probe: true,
+        };
+        assert!(core
+            .submit_sticker_chunk("one", &mut state, &chunk, &source, true)
+            .unwrap()
+            .is_none());
+    }
 
     fn has_ffmpeg() -> bool {
         std::process::Command::new("ffmpeg")

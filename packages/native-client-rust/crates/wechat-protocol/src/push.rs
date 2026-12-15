@@ -300,15 +300,23 @@ impl AsyncConnection {
         cgi: u16,
         command: u32,
         plain: &[u8],
+        records: Option<crate::sticker_send::RecordMode>,
         before_submit: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<u8>> {
         self.keepalive().await?;
         let sequence = next_sequence(&mut self.sequence)?;
         let packet = AuthenticatedPacket::prepare(state, cgi, plain)?;
         before_submit()?;
-        self.session
-            .send_application(command, sequence, &packet.packet)
-            .await?;
+        if let Some(mode) = records {
+            ensure!((cgi, command) == (175, 68), "Invalid sticker route");
+            self.session
+                .send_sticker_records(sequence, &packet.packet, mode)
+                .await?;
+        } else {
+            self.session
+                .send_application(command, sequence, &packet.packet)
+                .await?;
+        }
         let timeout_ms = u64::try_from(self.timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
@@ -347,7 +355,11 @@ impl AsyncConnection {
     ) -> Result<wire::Heartbeat> {
         let now_secs = self.clock.unix_time_secs()?;
         let request = wire::heartbeat_request_at(state, cursor, now_secs)?;
-        wire::decode_heartbeat(&self.rpc(state, 518, 238, &request, before_submit).await?)
+        wire::decode_heartbeat(
+            &self
+                .rpc(state, 518, 238, &request, None, before_submit)
+                .await?,
+        )
     }
 
     pub(crate) async fn sticker_chunk_guarded(
@@ -356,8 +368,9 @@ impl AsyncConnection {
         chunk: &crate::sticker_send::StickerSendChunk<'_>,
         before_submit: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<u8>> {
-        let request = crate::sticker_send::sticker_send_request(state, chunk)?;
-        self.rpc(state, 175, 68, &request, before_submit).await
+        let (request, records) = crate::sticker_send::longlink_request(state, chunk)?;
+        self.rpc(state, 175, 68, &request, records, before_submit)
+            .await
     }
 
     pub(crate) async fn send_one_way_guarded(
@@ -386,7 +399,9 @@ impl AsyncConnection {
         let sent = if cursor.is_empty() { &[0][..] } else { cursor };
         let request = wire::sync_request(sent, &state.device.device_type, scene)?;
         wire::decode_sync(
-            &self.rpc(state, 138, 121, &request, before_submit).await?,
+            &self
+                .rpc(state, 138, 121, &request, None, before_submit)
+                .await?,
             cursor,
         )
     }

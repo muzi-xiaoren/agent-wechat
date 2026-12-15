@@ -33,17 +33,84 @@ pub struct StickerSendChunk<'a> {
     /// Initial empty probe; only valid at offset zero.
     pub probe: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordMode {
+    Split,
+    Large,
+}
+
+// Build-time allowlist of SHA-256(recipient + newline + lowercase sticker MD5).
+// An ordinary build never selects a trial or changes the short-link path.
+fn select_mode(
+    chunk: &StickerSendChunk<'_>,
+    split: Option<&str>,
+    large: Option<&str>,
+) -> Option<RecordMode> {
+    if (split.is_none() && large.is_none())
+        || !chunk.recipient.starts_with("wxid_")
+        || chunk.recipient.ends_with("@chatroom")
+        || chunk.recipient.len() > 512
+        || chunk.id.len() != 32
+    {
+        return None;
+    }
+    let fingerprint = hex::encode(crate::crypto::sha256(
+        format!("{}\n{}", chunk.recipient, chunk.id.to_ascii_lowercase()).as_bytes(),
+    ));
+    match (split == Some(&fingerprint), large == Some(&fingerprint)) {
+        (true, false) => Some(RecordMode::Split),
+        (false, true) => Some(RecordMode::Large),
+        _ => None,
+    }
+}
+
+fn mode(chunk: &StickerSendChunk<'_>) -> Option<RecordMode> {
+    select_mode(
+        chunk,
+        option_env!("WX_STICKER_SPLIT_SHA256"),
+        option_env!("WX_STICKER_128_SHA256"),
+    )
+}
+
+fn continuation_limit(mode: Option<RecordMode>) -> usize {
+    if mode == Some(RecordMode::Large) {
+        128 * 1024
+    } else {
+        STICKER_SEND_CHUNK
+    }
+}
+
+pub(crate) fn longlink_request(
+    state: &AccountState,
+    chunk: &StickerSendChunk<'_>,
+) -> Result<(Vec<u8>, Option<RecordMode>)> {
+    let selected = mode(chunk).filter(|_| !chunk.probe);
+    let base = crate::wire::base_request(&state.device, state.uin, 0)?;
+    Ok((encode_body(&base, chunk, selected)?, selected))
+}
+
 /// Encode a sticker send chunk after the caller validates the complete sticker
 /// and identity, using [`sticker_wire_type`] for field 5 (`1` PNG, `5` JPEG,
 /// `2` GIF/WXGF). Field4 is a nested buffer, not raw bytes; no source rehash
 /// occurs per chunk.
 pub fn sticker_send_request(state: &AccountState, chunk: &StickerSendChunk<'_>) -> Result<Vec<u8>> {
+    ensure!(
+        mode(chunk).is_none(),
+        "Selected sticker requires an active long link"
+    );
     sticker_send_body(
         &crate::wire::base_request(&state.device, state.uin, 0)?,
         chunk,
     )
 }
 fn sticker_send_body(base: &[u8], chunk: &StickerSendChunk<'_>) -> Result<Vec<u8>> {
+    encode_body(base, chunk, None)
+}
+fn encode_body(
+    base: &[u8],
+    chunk: &StickerSendChunk<'_>,
+    selected: Option<RecordMode>,
+) -> Result<Vec<u8>> {
     ensure!(
         chunk.id.len() == 32
             && chunk.id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -63,7 +130,7 @@ fn sticker_send_body(base: &[u8], chunk: &StickerSendChunk<'_>) -> Result<Vec<u8
     let bytes = if chunk.probe {
         &[][..]
     } else {
-        &chunk.source[offset..(offset + STICKER_SEND_CHUNK).min(chunk.source.len())]
+        &chunk.source[offset..(offset + continuation_limit(selected)).min(chunk.source.len())]
     };
     let item = p::message(&[
         p::bytes(1, chunk.id.as_bytes()),
@@ -90,6 +157,14 @@ pub fn decode_sticker_send_acknowledgement(
     raw: &[u8],
     chunk: &StickerSendChunk<'_>,
 ) -> Result<StickerSendAcknowledgement> {
+    decode_ack(raw, chunk, mode(chunk))
+}
+
+fn decode_ack(
+    raw: &[u8],
+    chunk: &StickerSendChunk<'_>,
+    selected: Option<RecordMode>,
+) -> Result<StickerSendAcknowledgement> {
     let fields = p::decode(raw)?;
     ensure!(p::base_code(&fields)? == 0, "sticker_send_rejected");
     ensure!(
@@ -113,7 +188,8 @@ pub fn decode_sticker_send_acknowledgement(
         ensure!(
             next > chunk.offset
                 && next as usize
-                    <= (chunk.offset as usize + STICKER_SEND_CHUNK).min(chunk.source.len()),
+                    <= (chunk.offset as usize + continuation_limit(selected))
+                        .min(chunk.source.len()),
             "sticker_send_reply_mismatch"
         );
     }
@@ -136,6 +212,69 @@ pub fn decode_sticker_send_acknowledgement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_requires_exact_peer_and_sticker_and_excludes_rooms() {
+        let source = vec![7; 140_000];
+        let mut chunk = StickerSendChunk {
+            id: "900150983cd24fb0d6963f7d28e17f72",
+            recipient: "wxid_fixture",
+            client_id: "intent-1",
+            source: &source,
+            offset: 0,
+            probe: false,
+        };
+        let digest = hex::encode(crate::crypto::sha256(
+            b"wxid_fixture\n900150983cd24fb0d6963f7d28e17f72",
+        ));
+        assert_eq!(select_mode(&chunk, None, None), None);
+        assert_eq!(
+            select_mode(&chunk, Some(&digest), None),
+            Some(RecordMode::Split)
+        );
+        assert_eq!(
+            select_mode(&chunk, None, Some(&digest)),
+            Some(RecordMode::Large)
+        );
+        assert_eq!(select_mode(&chunk, Some(&digest), Some(&digest)), None);
+        chunk.recipient = "wxid_other";
+        assert_eq!(select_mode(&chunk, None, Some(&digest)), None);
+        chunk.recipient = "wxid_fixture@chatroom";
+        let room = hex::encode(crate::crypto::sha256(
+            b"wxid_fixture@chatroom\n900150983cd24fb0d6963f7d28e17f72",
+        ));
+        assert_eq!(select_mode(&chunk, None, Some(&room)), None);
+        chunk.recipient = "wxid_fixture";
+        chunk.id = "00000000000000000000000000000000";
+        assert_eq!(select_mode(&chunk, None, Some(&digest)), None);
+    }
+
+    #[test]
+    fn envelope_split_keeps_the_normal_piece_and_large_mode_bounds_the_tail() {
+        let source = vec![7; 140_000];
+        for (selected, offset, probe, len) in [
+            (None, 0, false, 8192),
+            (Some(RecordMode::Split), 0, false, 8192),
+            (Some(RecordMode::Large), 0, true, 0),
+            (Some(RecordMode::Large), 0, false, 131072),
+            (Some(RecordMode::Large), 131072, false, 8928),
+        ] {
+            let chunk = StickerSendChunk {
+                id: "900150983cd24fb0d6963f7d28e17f72",
+                recipient: "wxid_fixture",
+                client_id: "intent-1",
+                source: &source,
+                offset,
+                probe,
+            };
+            let encoded = encode_body(b"base", &chunk, selected).unwrap();
+            let outer = p::decode(&encoded).unwrap();
+            let item = p::decode(p::data(&outer, 3).unwrap()).unwrap();
+            let buf = p::decode(p::data(&item, 4).unwrap()).unwrap();
+            assert_eq!(p::scalar(&buf, 1).unwrap(), len);
+            assert_eq!(p::data(&buf, 2).unwrap().len() as u64, len);
+        }
+    }
+
     #[test]
     fn independently_encoded_probe_and_final_match_field_boundaries() {
         let base = hex::decode("0a0010011a0664657669636520012a056c696e75783000").unwrap();
@@ -215,6 +354,14 @@ mod tests {
         );
         chunk.probe = false;
         assert!(decode_sticker_send_acknowledgement(&reply(8193, 42), &chunk).is_err());
+        assert!(decode_ack(&reply(8193, 42), &chunk, Some(RecordMode::Split)).is_err());
+        assert_eq!(
+            decode_ack(&reply(8193, 42), &chunk, Some(RecordMode::Large))
+                .unwrap()
+                .next_offset,
+            8193
+        );
+        assert!(decode_ack(&reply(8193, 0), &chunk, Some(RecordMode::Large)).is_err());
         assert_eq!(
             decode_sticker_send_acknowledgement(&reply(8192, 42), &chunk)
                 .unwrap()
