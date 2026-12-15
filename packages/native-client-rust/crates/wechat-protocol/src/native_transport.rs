@@ -292,11 +292,7 @@ impl NativeHttpTransport {
         builder = match policy {
             DestinationPolicy::System => builder,
             DestinationPolicy::PublicOnly => {
-                let overrides = std::env::var("WX_STICKER_CDN_ADDRS").unwrap_or_default();
-                builder.dns_resolver(Arc::new(CheckedResolver {
-                    allowed,
-                    sticker_hosts: serde_json::from_str(&overrides).unwrap_or_default(),
-                }))
+                builder.dns_resolver(Arc::new(CheckedResolver { allowed }))
             }
         };
         builder.build().context("HTTP client setup failed")
@@ -564,13 +560,10 @@ impl fmt::Display for DestinationRefused {
 
 impl std::error::Error for DestinationRefused {}
 
-type StickerHosts = std::collections::BTreeMap<String, Vec<IpAddr>>;
-
 /// Resolver for [`DestinationPolicy::PublicOnly`]: the connection is made
 /// only to the addresses returned here, after every one of them passed the
 /// check.
 struct CheckedResolver {
-    sticker_hosts: StickerHosts,
     allowed: fn(IpAddr) -> bool,
 }
 
@@ -578,27 +571,14 @@ impl reqwest::dns::Resolve for CheckedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let allowed = self.allowed;
         let host = name.as_str().to_owned();
-        let replacement = sticker_addresses(&host, &self.sticker_hosts);
         Box::pin(async move {
             let resolved = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .collect::<Vec<_>>();
-            let addresses = checked_addresses(resolved, allowed).or_else(|error| {
-                // Some local resolvers return synthetic addresses. Only accept a
-                // separately configured, exact CDN host and recheck every address.
-                checked_addresses(replacement.ok_or(error)?, allowed)
-            })?;
+            let addresses = checked_addresses(resolved, allowed)?;
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
-}
-
-fn sticker_addresses(host: &str, entries: &StickerHosts) -> Option<Vec<SocketAddr>> {
-    if !crate::media::STICKER_HOSTS.contains(&host) {
-        return None;
-    }
-    let ips = entries.get(host)?;
-    Some(ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect())
 }
 
 /// Accept a resolution only when it is nonempty, bounded and entirely
@@ -624,20 +604,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use url::Url;
-
-    #[test]
-    fn sticker_override_is_exact_and_still_requires_public_addresses() {
-        let host = "wxapp.tc.qq.com";
-        let raw = r#"{"wxapp.tc.qq.com":["224.0.0.1","127.0.0.1"],"example.org":["1.1.1.1"]}"#;
-        let raw: &StickerHosts = &serde_json::from_str(raw).unwrap();
-        assert!(sticker_addresses("example.org", raw).is_none());
-        assert!(sticker_addresses("wxapp.tc.qq.com.cn", raw).is_none());
-        let mapped = sticker_addresses(host, raw).unwrap();
-        assert!(checked_addresses(mapped, crate::media::public_ip).is_err());
-        let valid = serde_json::from_str(r#"{"wxapp.tc.qq.com":["1.1.1.1"]}"#).unwrap();
-        let mapped = sticker_addresses(host, &valid).unwrap();
-        assert!(checked_addresses(mapped, crate::media::public_ip).is_ok());
-    }
 
     fn get(url: &str, max_response_bytes: usize, timeout: Duration) -> HttpRequest {
         HttpRequest {
