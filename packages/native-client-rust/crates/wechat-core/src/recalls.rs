@@ -752,7 +752,7 @@ impl Core {
             .filter(|_| enrich_quotes)
             .filter_map(|message| {
                 let thread = message.peer.as_ref()?;
-                let (server, _) = crate::quotes::message_app(message)?.reference?;
+                let server = crate::quotes::quoted_server(message, own)?;
                 Some((thread.clone(), server))
             })
             .collect::<BTreeSet<_>>()
@@ -795,8 +795,8 @@ impl Core {
             let quoted_recalled = message
                 .peer
                 .as_ref()
-                .zip(crate::quotes::message_app(&message).and_then(|app| app.reference))
-                .is_some_and(|(thread, (server, _))| recalled.contains(&(thread.clone(), server)));
+                .zip(crate::quotes::quoted_server(&message, own))
+                .is_some_and(|(thread, server)| recalled.contains(&(thread.clone(), server)));
             self.normalize_recalled_with_quote_status(
                 account,
                 message,
@@ -829,10 +829,9 @@ impl Core {
         };
         let quoted_recalled = if let Some(status) = quoted_status {
             status
-        } else if let (Some(thread), Some((server, _))) = (
-            msg.peer.as_deref(),
-            crate::quotes::message_app(&msg).and_then(|app| app.reference),
-        ) {
+        } else if let (Some(thread), Some(server)) =
+            (msg.peer.as_deref(), crate::quotes::quoted_server(&msg, own))
+        {
             self.quote_is_recalled(account, thread, &server, reader, own)?
         } else {
             false
@@ -997,6 +996,28 @@ mod summary_recall_tests {
             .unwrap();
         assert_eq!(recalled["body"], RECALLED_BODY);
         assert!(recalled.get("summary").is_none());
+
+        // A hand-written source-only sticker reference to the same recalled card.
+        let sticker = || {
+            let mut msg = make_message("504", 47, "");
+            msg.content.text = None;
+            msg.source.text = Some("<msgsource><refermsg><type>42</type><svrid>501</svrid><fromusr>peer</fromusr></refermsg></msgsource>".into());
+            msg
+        };
+        let single = core
+            .normalize_recalled("acct", sticker(), Some("self"), &reader)
+            .unwrap();
+        let batch = core
+            .normalize_recalled_batch("acct", vec![sticker()], Some("self"), &reader)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        for row in [single, batch] {
+            assert_eq!(row["quote"]["state"], "recalled");
+            assert!(row["quote"].get("senderId").is_none());
+            assert!(row["quote"].get("direction").is_none());
+        }
 
         let quote = make_message(
             "503",

@@ -2,6 +2,10 @@
 //! metadata uses the same validated, server-owned transfer path as ordinary media.
 use serde_json::{json, Value};
 
+#[path = "sticker_reference.rs"]
+mod sticker_reference;
+pub(crate) use sticker_reference::{quoted_server, sticker_reference};
+
 pub(crate) struct AppMessage {
     pub subtype: i32,
     pub title: Option<String>,

@@ -689,7 +689,8 @@ pub(crate) fn normalized_message(
     let quote = app
         .as_ref()
         .filter(|a| a.subtype == 57)
-        .and_then(|a| crate::quotes::embedded_quote(a, own));
+        .and_then(|a| crate::quotes::embedded_quote(a, own))
+        .or_else(|| crate::quotes::sticker_reference(&msg, own));
     let parsed_link = app.as_ref().and_then(|a| a.link.as_ref());
     let link = parsed_link.map(|l| &l.card);
     if let Some(parsed) = parsed_link {
