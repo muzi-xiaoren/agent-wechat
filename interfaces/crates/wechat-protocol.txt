@@ -1,4 +1,4 @@
-# Public API of the wechat-protocol crate (default features, aarch64-apple-darwin). Generated from rustdoc JSON; do not edit.
+# Public API of the wechat-protocol crate (default features, x86_64-unknown-linux-gnu). Generated from rustdoc JSON; do not edit.
 # Run `pnpm interfaces` after changing the crate. Format: ITEM | SIGNATURE | DOC SUMMARY
 const wechat_protocol::MAX_CONTACT_REMARK_BYTES | usize | Longest personal remark accepted for submission, in UTF-8 bytes.
 const wechat_protocol::MAX_GROUP_ANNOUNCEMENT_CHARS | usize | Longest announcement the Linux editor saves, in characters.

@@ -1,4 +1,4 @@
-# Public API of the wechat-hub crate (default features, aarch64-apple-darwin). Generated from rustdoc JSON; do not edit.
+# Public API of the wechat-hub crate (default features, x86_64-unknown-linux-gnu). Generated from rustdoc JSON; do not edit.
 # Run `pnpm interfaces` after changing the crate. Format: ITEM | SIGNATURE | DOC SUMMARY
 fn wechat_hub::Hub::address | fn(&self) -> core::net::socket_addr::SocketAddr | The loopback address that serves the HTTP API, including the port it got.
 fn wechat_hub::Hub::server_id | fn(&self) -> &str | The data folder's server ID, the same `serverId` that `GET /v1/status` returns.
