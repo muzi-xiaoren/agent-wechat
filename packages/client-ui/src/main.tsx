@@ -7,6 +7,7 @@ import "./contact-details.css";
 import "./contact-labels.css";
 import { ChatsRail, ChatsSidebar } from "./chat-sidebar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
+import { useConversationVisible } from "./conversation-visibility.ts";
 import { minimizedThreads } from "./minimized-groups.ts";
 import { useMinimizedSidebar } from "./use-minimized-sidebar.ts";
 import { useTypingIndicator } from "./use-typing-indicator.ts";
@@ -51,8 +52,10 @@ import "./style.css";
 import "./primitives/spinner.css";
 import "./onboarding.css";
 import "./client.css";
+import "./chat-font-size.css";
 import "./thread-folding.css";
 import "./calls/calls.css";
+import "./chat-font-size.ts";
 import { CallStage } from "./calls/call-stage.tsx";
 import { CallWorkspaceChrome } from "./calls/call-workspace.tsx";
 import { clampSplitChatWidth, readSavedSplitWidth } from "./calls/call-layout.ts";
@@ -98,7 +101,8 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
   const returning = accounts.find((account) => account.id === last && account.authenticated === true);
   if (!returning) return { name: "accounts", server };
   const section = connection.cache.view(returning.id).section;
-  const name = section === "contacts" ? "contacts" : section === "favorites" ? "favorites" : section === "moments" ? "moments" : "chats";
+  const name =
+    section === "me" ? "me" : section === "contacts" ? "contacts" : section === "favorites" ? "favorites" : section === "moments" ? "moments" : "chats";
   return { name, server, account: returning.id };
 }
 function App() {
@@ -606,16 +610,24 @@ function Chats({
   const lastView = useRef<ViewRoute>({ name: "chats", ...here });
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
-  const section: "chats" | "contacts" | "favorites" | "moments" =
-    view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
-      ? "moments"
-      : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
-        ? "contacts"
-        : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
-          ? "favorites"
-          : "chats";
+  const section: "chats" | "contacts" | "favorites" | "moments" | "me" =
+    view.name === "me"
+      ? "me"
+      : view.name === "moments" || view.name === "moment-album" || view.name === "moment-notices" || view.name === "moment-detail"
+        ? "moments"
+        : view.name === "contacts" || view.name === "friend-requests" || view.name === "contact-labels"
+          ? "contacts"
+          : view.name === "favorites" || view.name === "favorite" || view.name === "favorite-new"
+            ? "favorites"
+            : "chats";
   const callSplitActive =
-    callStageOpen && callSplitChat && view.name !== "friend-requests" && view.name !== "contact-labels" && section !== "favorites" && section !== "moments";
+    callStageOpen &&
+    callSplitChat &&
+    view.name !== "friend-requests" &&
+    view.name !== "contact-labels" &&
+    section !== "favorites" &&
+    section !== "moments" &&
+    section !== "me";
   const contactLabels = useContactLabels(connection, state.account, section === "contacts");
   const minimized = useMinimizedSidebar({ view, section: section === "contacts" ? "contacts" : "chats", account: state.account, connection, here, listRoute });
   const selectedFavoriteId = view.name === "favorite" ? parseFavoriteRouteId(view.favorite) : null;
@@ -633,7 +645,15 @@ function Chats({
     view.name === "contact-labels" ||
     view.name === "favorite" ||
     view.name === "favorite-new" ||
-    section === "moments";
+    section === "moments" ||
+    section === "me";
+  const conversationVisible = useConversationVisible({
+    inChatsSection: section === "chats",
+    mobileConversationOpen: mobile,
+    callStageOpen,
+    callSplitActive,
+  });
+  const canPeekChat = conversationVisible && Boolean(state.selected) && state.messages.length > 0;
   const details = view.name === "info";
   const settings = route.name === "settings";
   useEffect(() => {
@@ -662,27 +682,18 @@ function Chats({
   }, [routeThread, synced, state.account, state.selected, state.loading, state.opening]);
   useEffect(() => {
     if (!desktop || !connection.desktopId) return;
-    const narrow = window.matchMedia("(max-width: 720px)");
-    const report = () => {
-      const focusedThread =
-        section === "chats" && (!narrow.matches || mobile) && !settings && !newChat && !accountMenu && (!callStageOpen || callSplitActive)
-          ? state.selected
-          : null;
-      void desktopInvoke("notifications_context", {
-        focus: {
-          connectionId: connection.desktopId,
-          accountId: state.account,
-          threadId: focusedThread,
-        },
-      });
-    };
-    report();
-    narrow.addEventListener("change", report);
+    const focusedThread = conversationVisible && !settings && !newChat && !accountMenu ? state.selected : null;
+    void desktopInvoke("notifications_context", {
+      focus: {
+        connectionId: connection.desktopId,
+        accountId: state.account,
+        threadId: focusedThread,
+      },
+    });
     return () => {
-      narrow.removeEventListener("change", report);
       void desktopInvoke("notifications_context", { focus: null });
     };
-  }, [connection, state.account, state.selected, section, mobile, settings, newChat, accountMenu, callStageOpen, callSplitActive]);
+  }, [connection, state.account, state.selected, conversationVisible, settings, newChat, accountMenu]);
   useEffect(() => {
     if (state.account) connection.cache.saveView(state.account, { section, categories });
   }, [connection, state.account, section, categories]);
@@ -974,7 +985,8 @@ function Chats({
         view.name === "friend-requests" ||
         view.name === "contact-labels" ||
         section === "favorites" ||
-        section === "moments"
+        section === "moments" ||
+        section === "me"
       ) {
         select(callTargetThreadId);
       }
@@ -1015,7 +1027,7 @@ function Chats({
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
         />
-      ) : section !== "moments" ? (
+      ) : section !== "moments" && section !== "me" ? (
         <ChatsSidebar
           connection={connection}
           state={state}
@@ -1294,6 +1306,7 @@ function Chats({
           focusTroubleshoot={focusTroubleshoot}
           initialSection={settingsInitialSection}
           supportIssueUrl={supportIssueUrl}
+          canPeekChat={canPeekChat}
         />
       )}
       {supportPrompt.visible && supportPrompt.step && (

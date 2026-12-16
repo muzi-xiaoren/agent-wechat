@@ -844,6 +844,12 @@ pub fn typescript() -> String {
         wechat_core::FavoriteChange::decl(),
         wechat_core::FavoriteNoteBlock::decl(),
         wechat_core::FavoriteNoteInput::decl(),
+        wechat_core::OwnProfileGender::decl(),
+        wechat_core::OwnProfileRegion::decl(),
+        wechat_core::OwnProfileCover::decl(),
+        wechat_core::OwnProfileView::decl(),
+        wechat_core::OwnProfilePatchInput::decl(),
+        wechat_core::OwnQrCodeStyle::decl(),
         wechat_core::FavoriteNoteChangeOutcome::decl(),
         wechat_core::FavoriteNoteChange::decl(),
         wechat_core::FavoriteTagAction::decl(),
@@ -1241,9 +1247,8 @@ mod tests {
         assert!(generated.contains("unreadCount: number | null"));
         assert!(generated.contains("type NativePage<T>"));
         assert!(generated.contains("quote?: QuoteSendReference"));
-        assert!(
-            generated.contains("type QuoteSendReference = { messageId: string, serverId: string,")
-        );
+        assert!(generated
+            .contains("type QuoteSendReference = { messageId?: string, serverId?: string,"));
     }
     #[test]
     fn text_mentions_contract_has_optional_fields_without_accepting_raw_source() {
@@ -1273,23 +1278,35 @@ mod tests {
         assert!(generated.contains("all?: boolean"));
     }
     #[test]
-    fn text_send_contract_preserves_both_quote_ids_and_rejects_untrusted_content() {
-        let request = serde_json::json!({"threadId":"peer","text":"Reply","quote":{"messageId":"opaque/source","serverId":"18446744073709551615"}});
-        let parsed: NativeTextSendRequest = serde_json::from_value(request.clone()).unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    fn text_send_contract_accepts_either_or_both_quote_ids_and_rejects_untrusted_content() {
+        for quote in [
+            serde_json::json!({"messageId":"opaque/source","serverId":"18446744073709551615"}),
+            serde_json::json!({"messageId":"opaque/source"}),
+            serde_json::json!({"serverId":"18446744073709551615"}),
+        ] {
+            let request = serde_json::json!({"threadId":"peer","text":"Reply","quote":quote});
+            let parsed: NativeTextSendRequest = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+        }
         let plain = serde_json::json!({"threadId":"peer","text":"Reply"});
         let parsed: NativeTextSendRequest = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), plain);
         for quote in [
-            serde_json::json!({"messageId":"source"}),
-            serde_json::json!({"serverId":"42"}),
             serde_json::json!({"messageId":"source","serverId":9007199254740993u64}),
+            serde_json::json!({"messageId":42}),
+            serde_json::json!({"serverId":42}),
             serde_json::json!({"messageId":"source","serverId":"42","content":"caller text"}),
+            serde_json::json!({"serverId":"42","content":"caller text"}),
         ] {
-            let mut invalid = request.clone();
-            invalid["quote"] = quote;
+            let invalid = serde_json::json!({"threadId":"peer","text":"Reply","quote":quote});
             assert!(serde_json::from_value::<NativeTextSendRequest>(invalid).is_err());
         }
+        let schema =
+            serde_json::to_value(schemars::schema_for!(wechat_core::QuoteSendReference)).unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema.get("required").is_none());
+        assert!(schema["properties"]["messageId"].is_object());
+        assert!(schema["properties"]["serverId"].is_object());
     }
 }
 
