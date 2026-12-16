@@ -58,12 +58,12 @@ fn claim(used: &AtomicBool, verified: bool, matches_current: bool) -> Result<()>
 }
 
 impl Core {
+    /// Maximum decoded JPEG length accepted for a profile update.
+    pub const MAX_OWN_AVATAR_BYTES: usize = NativeClient::MAX_OWN_AVATAR_BYTES;
+
     /// Validate a candidate before making any contact request.
     pub fn valid_trial_avatar(bytes: &[u8]) -> bool {
-        bytes.len() <= 30_000
-            && wechat_media::inspect_image(bytes).is_ok_and(|info| {
-                info.content_type == "image/jpeg" && info.width == info.height && info.width <= 1024
-            })
+        NativeClient::valid_own_avatar(bytes)
     }
 
     /// Retrieve the large profile picture advertised for this connected account.

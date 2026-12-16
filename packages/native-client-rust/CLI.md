@@ -68,13 +68,15 @@ private and must not exist yet. The server may have resized or recompressed it.
 wx --account ACCOUNT_ID accounts avatar --output ./before.img
 ```
 
-An update affects the account in every chat. Desktop acceptance is unverified.
+An update affects the account in every chat. Large uploads require sequential acknowledgements.
 Use a test account and inspect the backup before making a change. Keep an
 independent way to restore the picture. The backup may exceed the upload limit.
 The daemon refuses updates unless started with both `WX_AVATAR_LAB_ACCOUNT`
 (the exact account ID) and `WX_AVATAR_LAB_SHA256` (lowercase SHA-256 of the
-new file). Use a private square JPEG of at most 1024 pixels and 30,000 bytes.
+new file). Use a private square JPEG of at most 2048 pixels and 256 KiB.
 The new file is uploaded as provided, including any embedded metadata.
+Each request carries up to 30,000 bytes. Any missing or unexpected acknowledgement
+stops the upload without retrying.
 
 ```bash
 wx --account ACCOUNT_ID accounts set-avatar ./new.jpg --backup ./before.img --confirm ACCOUNT_ID

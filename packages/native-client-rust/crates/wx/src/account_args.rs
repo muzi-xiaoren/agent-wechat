@@ -11,7 +11,7 @@ pub(crate) enum AccountCommand {
     },
     /// Experimental one-shot update. Requires daemon opt-in and admin access.
     SetAvatar {
-        /// Private square JPEG file, up to 30,000 bytes and 1024 pixels.
+        /// Private square JPEG file, up to 256 KiB and 2048 pixels.
         file: PathBuf,
         /// Private file saved by accounts avatar.
         #[arg(long)]

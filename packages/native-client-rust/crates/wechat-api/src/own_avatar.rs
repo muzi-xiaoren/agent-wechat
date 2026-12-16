@@ -2,8 +2,15 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+const MAX_BASE64: usize = Core::MAX_OWN_AVATAR_BYTES.div_ceil(3) * 4;
+
 pub(super) fn routes() -> Router<App> {
-    Router::new().api_route("/v1/accounts/{a}/profile/avatar", get(backup).post(update))
+    Router::new().api_route(
+        "/v1/accounts/{a}/profile/avatar",
+        get(backup)
+            .post(update)
+            .layer(DefaultBodyLimit::max(MAX_BASE64 + 1024)),
+    )
 }
 
 #[cfg(test)]
@@ -61,7 +68,7 @@ async fn backup(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OwnAvatarRequest {
-    /// Square JPEG as standard base64, at most 30,000 decoded bytes.
+    /// Square JPEG as standard base64, at most 256 KiB decoded.
     jpeg: String,
     /// Lowercase SHA-256 of the saved large avatar.
     backup_sha256: String,
@@ -81,7 +88,7 @@ async fn update(
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "admin")?;
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_avatar_request");
-    if input.jpeg.len() > 40_000
+    if input.jpeg.len() > MAX_BASE64
         || input.backup_sha256.len() != 64
         || !input
             .backup_sha256
@@ -147,6 +154,35 @@ mod tests {
                     StatusCode::FORBIDDEN
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn own_avatar_body_allows_hd_but_still_has_a_limit() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("db")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store, None).unwrap();
+        let router = router(core, "0123456789abcdef0123456789abcdef");
+        for (len, expected) in [
+            (239_236, StatusCode::BAD_REQUEST),
+            (300_000, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            // An invalid digest keeps this entirely local, even with an enabled daemon.
+            let body = json!({"jpeg":STANDARD.encode(vec![0; len]), "backupSha256":"bad"});
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/accounts/one/profile/avatar")
+                .header("authorization", "Bearer 0123456789abcdef0123456789abcdef")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                expected
+            );
         }
     }
 

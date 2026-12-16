@@ -29,11 +29,10 @@ pub(super) async fn upload(r: &Remote, file: &Path, backup: &Path, confirm: &str
     );
     let original = private_input(backup, MAX_BACKUP)?;
     wechat_media::inspect_image(&original)?;
-    let jpeg = private_input(file, 30_000)?;
-    let info = wechat_media::inspect_image(&jpeg)?;
+    let jpeg = private_input(file, Core::MAX_OWN_AVATAR_BYTES as u64)?;
     anyhow::ensure!(
-        info.content_type == "image/jpeg" && info.width == info.height && info.width <= 1024,
-        "expected a square JPEG no larger than 1024 pixels"
+        Core::valid_trial_avatar(&jpeg),
+        "expected a square JPEG up to 2048 pixels and 256 KiB"
     );
     let body = json!({"jpeg":STANDARD.encode(jpeg),"backupSha256":format!("{:x}",Sha256::digest(original))});
     let result = r
