@@ -284,7 +284,7 @@ mod tests {
             let fields = p::decode(&encoded).unwrap();
             let bytes = p::unbuffer(p::data(&fields, 5).unwrap()).unwrap();
             assert_eq!(bytes, part);
-            out.extend_from_slice(bytes);
+            out.extend_from_slice(&bytes);
             upload.accept(&ack(image.len(), out.len())).unwrap();
         }
         assert_eq!(out, image);
