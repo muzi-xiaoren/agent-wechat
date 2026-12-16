@@ -89,9 +89,9 @@ It checks the backup against a fresh download. If the JPEG bytes vary, save a
 fresh backup on the enabled daemon and use that exact file within ten minutes.
 For this comparison the daemon temporarily retains only the latest enabled
 account backup in memory. It requires the same account, login epoch, advertised
-URL and dimensions (up to 2048 pixels per edge). Each decoded RGB channel may
-differ by at most 16 levels, with a mean absolute difference of at most 0.25
-across all channels. The daemon permits one submission per process. A restart
+URL and dimensions (up to 2048 pixels per edge). At most 0.05% of decoded RGB channel samples may differ by more than 16 levels.
+No sample may differ by more than 24 and the mean absolute difference must
+remain at most 0.25. The daemon permits one submission per process. A restart
 resets this limit. Remove the opt-in settings after the trial. A positive acknowledgement does not prove every client refreshed.
 On any error or timeout, inspect the account directly and do not retry.
 

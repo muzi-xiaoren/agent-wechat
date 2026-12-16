@@ -97,14 +97,17 @@ fn close_rgb(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     let mut total = 0u64;
+    let mut outliers = 0usize;
     for (left, right) in a.iter().zip(b) {
         let delta = left.abs_diff(*right);
-        if delta > 16 {
+        if delta > 24 {
             return false;
         }
+        outliers += usize::from(delta > 16);
         total += u64::from(delta);
     }
-    total * 4 <= a.len() as u64
+    // Allow isolated JPEG outliers on at most 0.05% of the channel samples.
+    outliers <= a.len() / 2000 && total * 4 <= a.len() as u64
 }
 
 #[cfg(test)]
@@ -147,6 +150,24 @@ mod tests {
         current.source = [1; 32];
         backup.expires = Instant::now();
         assert!(!backup.matches(&current, &hash));
+    }
+
+    #[test]
+    fn avatar_backup_tolerates_only_sparse_channel_outliers() {
+        let before = vec![0; 256 * 256 * 3];
+        let mut after = before.clone();
+        let limit = before.len() / 2000;
+        after[0] = 17;
+        assert!(close_rgb(&before, &after));
+        after[..limit].fill(24);
+        assert!(close_rgb(&before, &after));
+        after[limit] = 17;
+        assert!(!close_rgb(&before, &after));
+        after.fill(0);
+        after[0] = 25;
+        assert!(!close_rgb(&before, &after));
+        after.fill(1);
+        assert!(!close_rgb(&before, &after));
     }
 
     #[test]
