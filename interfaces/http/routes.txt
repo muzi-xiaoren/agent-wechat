@@ -360,7 +360,6 @@ request OfficialProfileRequest | object, rejects unknown fields | Where to find 
 request OfficialProfileRequest.accountId | string, nullable | ID of the account expected to own this profile. The request is refused if the profile is not already attached to that account.
 request OfficialProfileRequest.path | string, nullable | Absolute path on the daemon's host to a home folder containing `xwechat_files`, to that folder, or to one account's folder. When omitted, the daemon searches only its own home folder.
 request OwnAvatarRequest | object, rejects unknown fields | A single opt-in profile update for the currently authenticated account.
-request OwnAvatarRequest.backupSha256 | string, required | Lowercase SHA-256 of the saved large avatar.
 request OwnAvatarRequest.jpeg | string, required | Square JPEG as standard base64, at most 256 KiB decoded.
 request PageQuery | object, rejects unknown fields | Paging and filter options for list routes.
 request PageQuery.blocked | boolean, nullable | Contact lists only: `true` lists only blocked friends, `false` only unblocked ones.

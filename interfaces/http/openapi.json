@@ -10683,18 +10683,13 @@
         "additionalProperties": false,
         "description": "A single opt-in profile update for the currently authenticated account.",
         "properties": {
-          "backupSha256": {
-            "description": "Lowercase SHA-256 of the saved large avatar.",
-            "type": "string"
-          },
           "jpeg": {
             "description": "Square JPEG as standard base64, at most 256 KiB decoded.",
             "type": "string"
           }
         },
         "required": [
-          "jpeg",
-          "backupSha256"
+          "jpeg"
         ],
         "type": "object"
       },
