@@ -88,8 +88,6 @@ const BY_MESSAGE: &[(&str, StatusCode)] = &[
     ("article_link_required", StatusCode::CONFLICT),
     ("article_unavailable", StatusCode::BAD_GATEWAY),
     ("article_upstream_rejected", StatusCode::BAD_GATEWAY),
-    ("avatar_already_current", StatusCode::CONFLICT),
-    ("avatar_backup_changed", StatusCode::CONFLICT),
     ("avatar_trial_used", StatusCode::CONFLICT),
     ("chat_history_item_not_found", StatusCode::NOT_FOUND),
     ("contact_card_avatar_unavailable", StatusCode::NOT_FOUND),

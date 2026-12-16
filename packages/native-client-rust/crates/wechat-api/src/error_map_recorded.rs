@@ -79,8 +79,6 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         503,
         "authorization_generation_changed",
     ),
-    (codes::AVATAR_ALREADY_CURRENT, 409, "avatar_already_current"),
-    (codes::AVATAR_BACKUP_CHANGED, 409, "avatar_backup_changed"),
     (codes::AVATAR_NOT_ADVERTISED, 500, "operation_failed"),
     (codes::AVATAR_TRIAL_USED, 409, "avatar_trial_used"),
     (codes::BIG_XML_CHUNK_LIMIT_EXCEEDED, 500, "operation_failed"),

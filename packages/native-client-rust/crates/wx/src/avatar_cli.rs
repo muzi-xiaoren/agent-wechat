@@ -22,19 +22,17 @@ pub(super) async fn backup(r: &Remote, output: &Path) -> Result<Value> {
     )
 }
 
-pub(super) async fn upload(r: &Remote, file: &Path, backup: &Path, confirm: &str) -> Result<Value> {
+pub(super) async fn upload(r: &Remote, file: &Path, confirm: &str) -> Result<Value> {
     anyhow::ensure!(
         r.account.as_deref() == Some(confirm) && !confirm.is_empty(),
         "confirm the selected account ID"
     );
-    let original = private_input(backup, MAX_BACKUP)?;
-    wechat_media::inspect_image(&original)?;
     let jpeg = private_input(file, Core::MAX_OWN_AVATAR_BYTES as u64)?;
     anyhow::ensure!(
         Core::valid_trial_avatar(&jpeg),
         "expected a square JPEG up to 2048 pixels and 256 KiB"
     );
-    let body = json!({"jpeg":STANDARD.encode(jpeg),"backupSha256":format!("{:x}",Sha256::digest(original))});
+    let body = json!({"jpeg":STANDARD.encode(jpeg)});
     let result = r
         .post(&r.path("profile/avatar")?, body)
         .await

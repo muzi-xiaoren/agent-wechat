@@ -121,11 +121,9 @@ async fn accounts(
     let r = &session.r;
     Ok(match command {
         AccountCommand::Avatar { output } => avatar_cli::backup(r, &output).await?,
-        AccountCommand::SetAvatar {
-            file,
-            backup,
-            confirm,
-        } => avatar_cli::upload(r, &file, &backup, &confirm).await?,
+        AccountCommand::SetAvatar { file, confirm } => {
+            avatar_cli::upload(r, &file, &confirm).await?
+        }
         AccountCommand::List => r.get("v1/accounts").await?,
         AccountCommand::Create { id, alias } => {
             if id.is_none() && alias.is_none() {

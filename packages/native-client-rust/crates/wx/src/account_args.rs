@@ -13,9 +13,6 @@ pub(crate) enum AccountCommand {
     SetAvatar {
         /// Private square JPEG file, up to 256 KiB and 2048 pixels.
         file: PathBuf,
-        /// Private file saved by accounts avatar.
-        #[arg(long)]
-        backup: PathBuf,
         /// Repeat the selected account ID to confirm a real profile change.
         #[arg(long)]
         confirm: String,

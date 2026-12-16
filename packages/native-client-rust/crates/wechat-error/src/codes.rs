@@ -34,8 +34,6 @@ codes! {
     ARTICLE_UPSTREAM_REJECTED = "article_upstream_rejected",
     AUTH_REQUIRED = "auth_required",
     AUTHORIZATION_GENERATION_CHANGED = "authorization_generation_changed",
-    AVATAR_ALREADY_CURRENT = "avatar_already_current",
-    AVATAR_BACKUP_CHANGED = "avatar_backup_changed",
     AVATAR_NOT_ADVERTISED = "avatar_not_advertised",
     AVATAR_TRIAL_USED = "avatar_trial_used",
     BIG_XML_CHUNK_LIMIT_EXCEEDED = "big_xml_chunk_limit_exceeded",

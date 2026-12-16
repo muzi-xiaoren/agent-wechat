@@ -70,8 +70,6 @@ async fn backup(
 pub(crate) struct OwnAvatarRequest {
     /// Square JPEG as standard base64, at most 256 KiB decoded.
     jpeg: String,
-    /// Lowercase SHA-256 of the saved large avatar.
-    backup_sha256: String,
 }
 
 fn allowed(a: &str, bytes: &[u8], account: Option<&str>, digest: Option<&str>) -> bool {
@@ -88,13 +86,7 @@ async fn update(
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "admin")?;
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_avatar_request");
-    if input.jpeg.len() > MAX_BASE64
-        || input.backup_sha256.len() != 64
-        || !input
-            .backup_sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if input.jpeg.len() > MAX_BASE64 {
         return Err(invalid());
     }
     let bytes = STANDARD.decode(input.jpeg).map_err(|_| invalid())?;
@@ -109,9 +101,7 @@ async fn update(
     if !Core::valid_trial_avatar(&bytes) {
         return Err(invalid());
     }
-    app.core
-        .try_own_avatar(&a, bytes, &input.backup_sha256)
-        .await?;
+    app.core.try_own_avatar(&a, bytes).await?;
     Ok(Json(json!({"accepted":true})))
 }
 
@@ -147,7 +137,7 @@ mod tests {
                     .uri("/v1/accounts/one/profile/avatar")
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jpeg":"","backupSha256":""}"#))
+                    .body(Body::from(r#"{"jpeg":""}"#))
                     .unwrap();
                 assert_eq!(
                     router.clone().oneshot(req).await.unwrap().status(),
@@ -167,11 +157,11 @@ mod tests {
         let core = Core::new(store, None).unwrap();
         let router = router(core, "0123456789abcdef0123456789abcdef");
         for (len, expected) in [
-            (239_236, StatusCode::BAD_REQUEST),
+            (239_236, StatusCode::FORBIDDEN),
             (300_000, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
-            // An invalid digest keeps this entirely local, even with an enabled daemon.
-            let body = json!({"jpeg":STANDARD.encode(vec![0; len]), "backupSha256":"bad"});
+            // The unconfigured test account must reject a valid-sized body before any upload.
+            let body = json!({"jpeg":STANDARD.encode(vec![0; len])});
             let req = Request::builder()
                 .method("POST")
                 .uri("/v1/accounts/one/profile/avatar")
@@ -188,6 +178,7 @@ mod tests {
 
     #[test]
     fn own_avatar_is_off_by_default_and_bound_to_exact_bytes() {
+        assert!(serde_json::from_value::<OwnAvatarRequest>(json!({"jpeg":"aQ=="})).is_ok());
         let digest = format!("{:x}", Sha256::digest(b"new"));
         assert!(!allowed("one", b"new", None, None));
         assert!(!allowed("two", b"new", Some("one"), Some(&digest)));

@@ -69,8 +69,7 @@ wx --account ACCOUNT_ID accounts avatar --output ./before.img
 ```
 
 An update affects the account in every chat. Large uploads require sequential acknowledgements.
-Use a test account and inspect the backup before making a change. Keep an
-independent way to restore the picture. The backup may exceed the upload limit.
+The download command is optional. Updating does not fetch or compare the current avatar.
 The daemon refuses updates unless started with both `WX_AVATAR_LAB_ACCOUNT`
 (the exact account ID) and `WX_AVATAR_LAB_SHA256` (lowercase SHA-256 of the
 new file). Use a private square JPEG of at most 2048 pixels and 256 KiB.
@@ -79,19 +78,12 @@ Each request carries up to 30,000 bytes. Any missing or unexpected acknowledgeme
 stops the upload without retrying.
 
 ```bash
-wx --account ACCOUNT_ID accounts set-avatar ./new.jpg --backup ./before.img --confirm ACCOUNT_ID
+wx --account ACCOUNT_ID accounts set-avatar ./new.jpg --confirm ACCOUNT_ID
 wx --account ACCOUNT_ID accounts avatar --output ./after.img
 ```
 
 The admin routes are GET and POST on `/v1/accounts/{a}/profile/avatar`.
-POST accepts `jpeg` (standard base64) and `backupSha256` (lowercase hex).
-It checks the backup against a fresh download. If the JPEG bytes vary, save a
-fresh backup on the enabled daemon and use that exact file within ten minutes.
-For this comparison the daemon temporarily retains only the latest enabled
-account backup in memory. It requires the same account, login epoch, advertised
-URL and dimensions (up to 2048 pixels per edge). At most 0.05% of decoded RGB channel samples may differ by more than 16 levels.
-No sample may differ by more than 24 and the mean absolute difference must
-remain at most 0.25. The daemon permits one submission per process. A restart
+POST accepts only `jpeg` (standard base64). The daemon permits one submission per process. A restart
 resets this limit. Remove the opt-in settings after the trial. A positive acknowledgement does not prove every client refreshed.
 On any error or timeout, inspect the account directly and do not retry.
 
