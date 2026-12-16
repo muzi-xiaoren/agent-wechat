@@ -1,5 +1,7 @@
 //! Live self-avatar reads and a single opt-in update. No contact cache writes.
 use super::*;
+#[path = "avatar_backup.rs"]
+mod avatar_backup;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wechat_protocol::NativeClient;
 
@@ -14,7 +16,12 @@ fn secure_url(source: &str) -> Result<String> {
     Ok(url.into())
 }
 
-async fn original(core: &Core, client: &NativeClient) -> Result<Vec<u8>> {
+async fn original(
+    core: &Core,
+    client: &NativeClient,
+    account: &str,
+    epoch: &Option<Vec<u8>>,
+) -> Result<avatar_backup::Current> {
     let lease = client.account_lease()?;
     let own = client.account_identity()?.own_username;
     let lookup = client
@@ -36,14 +43,15 @@ async fn original(core: &Core, client: &NativeClient) -> Result<Vec<u8>> {
     let http = crate::upstream::public_media_http(&*core.upstream)?;
     let image = wechat_protocol::media::download_advertised_avatar_async(&source, &*http).await?;
     ensure!(lease.current(), codes::SESSION_SUPERSEDED);
-    Ok(image)
+    let resource = serde_json::to_vec(&(account, epoch, own, source))?;
+    Ok(avatar_backup::Current {
+        bytes: image,
+        source: Sha256::digest(&resource).into(),
+    })
 }
 
-fn claim(used: &AtomicBool, current: &[u8], backup: &str, matches_current: bool) -> Result<()> {
-    ensure!(
-        format!("{:x}", Sha256::digest(current)) == backup,
-        codes::AVATAR_BACKUP_CHANGED
-    );
+fn claim(used: &AtomicBool, verified: bool, matches_current: bool) -> Result<()> {
+    ensure!(verified, codes::AVATAR_BACKUP_CHANGED);
     ensure!(!matches_current, codes::AVATAR_ALREADY_CURRENT);
     ensure!(!used.swap(true, Ordering::AcqRel), codes::AVATAR_TRIAL_USED);
     Ok(())
@@ -62,12 +70,13 @@ impl Core {
     pub async fn own_avatar(&self, account: &str) -> Result<Vec<u8>> {
         let (_, epoch) = self.authorized_contact_admission(account)?;
         let client = self.native_account(account, NativeOptions::default())?;
-        let bytes = original(self, &client).await?;
+        let current = original(self, &client, account, &epoch).await?;
         ensure!(
             self.authorized_contact_admission(account)?.1 == epoch,
             codes::SESSION_SUPERSEDED
         );
-        Ok(bytes)
+        avatar_backup::remember(account, &current);
+        Ok(current.bytes)
     }
 
     /// Attempt at most one avatar write per daemon process, bound to an expected backup.
@@ -81,18 +90,19 @@ impl Core {
         let client = self.native_account(account, NativeOptions::default())?;
         let lease = client.account_lease()?;
         ensure!(!SUBMITTED.load(Ordering::Acquire), codes::AVATAR_TRIAL_USED);
-        let current = original(self, &client).await?;
+        let current = original(self, &client, account, &epoch).await?;
         let core = self.clone();
         let account = account.to_owned();
-        let backup = backup.to_owned();
-        let matches_current = current == image;
+        let matches_current = current.bytes == image;
+        let verified = avatar_backup::verify(current, backup).await;
+        ensure!(verified, codes::AVATAR_BACKUP_CHANGED);
         client
             .upload_own_avatar_guarded(image, move || {
                 ensure!(
                     lease.current() && core.authorized_contact_admission(&account)?.1 == epoch,
                     codes::SESSION_SUPERSEDED
                 );
-                claim(&SUBMITTED, &current, &backup, matches_current)
+                claim(&SUBMITTED, verified, matches_current)
             })
             .await
     }
@@ -113,10 +123,9 @@ mod tests {
     #[test]
     fn own_avatar_claim_needs_matching_backup_and_never_replays() {
         let used = AtomicBool::new(false);
-        let hash = format!("{:x}", Sha256::digest(b"old"));
-        assert!(claim(&used, b"stale", &hash, false).is_err());
-        assert!(claim(&used, b"old", &hash, true).is_err());
-        claim(&used, b"old", &hash, false).unwrap();
-        assert!(claim(&used, b"old", &hash, false).is_err());
+        assert!(claim(&used, false, false).is_err());
+        assert!(claim(&used, true, true).is_err());
+        claim(&used, true, false).unwrap();
+        assert!(claim(&used, true, false).is_err());
     }
 }

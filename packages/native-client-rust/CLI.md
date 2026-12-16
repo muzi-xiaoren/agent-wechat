@@ -83,9 +83,14 @@ wx --account ACCOUNT_ID accounts avatar --output ./after.img
 
 The admin routes are GET and POST on `/v1/accounts/{a}/profile/avatar`.
 POST accepts `jpeg` (standard base64) and `backupSha256` (lowercase hex).
-It checks the backup against a fresh download and permits one submission per
-daemon process. A restart resets this limit. Remove the opt-in settings after
-the trial. A positive acknowledgement does not prove every client refreshed.
+It checks the backup against a fresh download. If the JPEG bytes vary, save a
+fresh backup on the enabled daemon and use that exact file within ten minutes.
+For this comparison the daemon temporarily retains only the latest enabled
+account backup in memory. It requires the same account, login epoch, advertised
+URL and dimensions (up to 2048 pixels per edge). Each decoded RGB channel may
+differ by at most 16 levels, with a mean absolute difference of at most 0.25
+across all channels. The daemon permits one submission per process. A restart
+resets this limit. Remove the opt-in settings after the trial. A positive acknowledgement does not prove every client refreshed.
 On any error or timeout, inspect the account directly and do not retry.
 
 ## Login and logout
