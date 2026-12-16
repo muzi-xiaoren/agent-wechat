@@ -4,6 +4,36 @@ use crate::{protobuf as p, Service, ServiceRejected};
 
 const CHUNK: usize = 30_000;
 
+// The media decoder reports one preview frame even for APNG. Only allow stills.
+fn static_png(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    while rest.len() >= 12 {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        if len > rest.len() - 12 {
+            return false;
+        }
+        match &rest[4..8] {
+            b"acTL" | b"fcTL" | b"fdAT" => return false,
+            b"IEND" => return rest.len() == 12 && len == 0,
+            _ => rest = &rest[len + 12..],
+        }
+    }
+    false
+}
+
+fn log_failure(stage: &str, offset: usize, error: &anyhow::Error) {
+    if let Some(rejected) = ServiceRejected::find(error) {
+        eprintln!(
+            "avatar_rejected stage={stage} offset={offset} service={:?} code={}",
+            rejected.service, rejected.code
+        );
+    } else {
+        eprintln!("avatar_unconfirmed stage={stage} offset={offset}");
+    }
+}
+
 struct AvatarUpload {
     bytes: Vec<u8>,
     hash: String,
@@ -15,7 +45,7 @@ impl AvatarUpload {
     fn new(bytes: Vec<u8>) -> Result<Self> {
         ensure!(
             NativeClient::valid_own_avatar(&bytes),
-            "invalid square avatar JPEG"
+            "invalid square avatar"
         );
         Ok(Self {
             hash: hex::encode(crate::crypto::md5(&bytes)),
@@ -62,17 +92,20 @@ impl AvatarUpload {
 
 impl NativeClient {
     /// Local size limit for one profile image, independent of the request chunk size.
-    pub const MAX_OWN_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+    pub const MAX_OWN_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 
     /// Check the local image policy before starting an upload.
     pub fn valid_own_avatar(bytes: &[u8]) -> bool {
         bytes.len() <= Self::MAX_OWN_AVATAR_BYTES
             && wechat_media::inspect_image(bytes).is_ok_and(|info| {
-                info.content_type == "image/jpeg" && info.width == info.height && info.width <= 4096
+                (info.content_type == "image/jpeg"
+                    || (info.content_type == "image/png" && static_png(bytes)))
+                    && info.width == info.height
+                    && info.width <= 4096
             })
     }
 
-    /// Submit a square JPEG, checking the guard once before the first piece.
+    /// Submit a square JPEG or lab PNG, checking the guard once before the first piece.
     /// Any error may follow submission. Inspect the current picture before any further attempt.
     pub async fn upload_own_avatar_guarded<F>(&self, image: Vec<u8>, before_submit: F) -> Result<()>
     where
@@ -85,6 +118,16 @@ impl NativeClient {
             Ok("60000") => 60000,
             _ => anyhow::bail!("unsupported lab chunk"),
         };
+        let kind = if upload.bytes.starts_with(b"\x89PNG") {
+            "png"
+        } else {
+            "jpeg"
+        };
+        eprintln!(
+            "avatar_start format={kind} bytes={} chunk={}",
+            upload.bytes.len(),
+            upload.chunk
+        );
         let mut guard = Some(before_submit);
         let transport = self.transport.clone();
         let options = self.options.clone();
@@ -116,8 +159,11 @@ impl NativeClient {
                         &request,
                         || guard.take().map_or(Ok(()), |check| check()),
                     )
-                    .await?;
-                    let done = upload.accept(&reply)?;
+                    .await
+                    .inspect_err(|e| log_failure("rpc", offset, e))?;
+                    let done = upload
+                        .accept(&reply)
+                        .inspect_err(|e| log_failure("ack", offset, e))?;
                     eprintln!(
                         "avatar_ack offset={} next={} elapsed_ms={}",
                         offset,
@@ -224,9 +270,35 @@ mod tests {
     }
 
     #[test]
+    fn avatar_png_preserves_bytes() {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(24, 24)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let mut image = data.into_inner();
+        let mut upload = AvatarUpload::new(image.clone()).unwrap();
+        upload.chunk = 37;
+        let mut out = Vec::new();
+        for part in image.chunks(37) {
+            let encoded = upload.encode(b"base").unwrap();
+            let fields = p::decode(&encoded).unwrap();
+            let bytes = p::unbuffer(p::data(&fields, 5).unwrap()).unwrap();
+            assert_eq!(bytes, part);
+            out.extend_from_slice(bytes);
+            upload.accept(&ack(image.len(), out.len())).unwrap();
+        }
+        assert_eq!(out, image);
+        image.push(0);
+        assert!(!NativeClient::valid_own_avatar(&image));
+        image.pop();
+        image.splice(33..33, *b"\0\0\0\0acTL\0\0\0\0");
+        assert!(!static_png(&image));
+    }
+
+    #[test]
     fn avatar_lab_offsets() {
         for chunk in [8192, CHUNK, 60000] {
-            for total in [262144, 524288, 1048576, 2097152] {
+            for total in [262144, 524288, 1048576, 2097152, 4194304] {
                 let mut upload = AvatarUpload {
                     bytes: vec![1; total],
                     hash: String::new(),

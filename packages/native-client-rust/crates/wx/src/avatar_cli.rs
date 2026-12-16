@@ -27,21 +27,41 @@ pub(super) async fn upload(
     file: &Path,
     confirm: &str,
     fit: Option<&str>,
+    raw_png: bool,
 ) -> Result<Value> {
     anyhow::ensure!(
         r.account.as_deref() == Some(confirm) && !confirm.is_empty(),
         "confirm the selected account ID"
     );
-    let jpeg = avatar_fit::for_upload(file, fit)?;
-    anyhow::ensure!(
-        Core::valid_own_avatar(&jpeg),
-        "expected a square JPEG up to 4096 pixels and 2 MiB"
-    );
-    let body = json!({"jpeg":STANDARD.encode(jpeg)});
-    let result = r
-        .post(&r.path("profile/avatar")?, body)
+    let body = if raw_png {
+        let data = private_input(file, Core::MAX_OWN_AVATAR_BYTES as u64)?;
+        anyhow::ensure!(fit.is_none() && data.starts_with(b"\x89PNG") && Core::valid_own_avatar(&data),
+            "expected a square still PNG up to 4096 px and 4 MiB; no conversion or upload attempted");
+        eprintln!(
+            "avatar_input format=png bytes={} sha256={:x}",
+            data.len(),
+            Sha256::digest(&data)
+        );
+        json!({"png": STANDARD.encode(data)})
+    } else {
+        let jpeg = avatar_fit::for_upload(file, fit)?;
+        anyhow::ensure!(
+            Core::valid_own_avatar(&jpeg),
+            "expected a square JPEG up to 4096 pixels and 4 MiB"
+        );
+        json!({"jpeg":STANDARD.encode(jpeg)})
+    };
+    let response = r
+        .response_with_timeout(
+            reqwest::Method::POST,
+            &r.path("profile/avatar")?,
+            Some(body),
+            None,
+            Duration::from_secs(300),
+        )
         .await
         .context("avatar update not confirmed; check the account before any further action")?;
+    let result = serde_json::from_slice(&bounded_bytes(response, 1024 * 1024).await?)?;
     verified(result)
 }
 

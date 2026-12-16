@@ -67,9 +67,9 @@ async fn backup(
 /// A profile picture update for the currently authenticated account.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OwnAvatarRequest {
-    /// Square JPEG as standard base64, at most 2 MiB decoded.
-    jpeg: String,
+pub(crate) enum OwnAvatarRequest {
+    Jpeg(String),
+    Png(String),
 }
 
 /// The server acknowledged every byte. Clients may still display a cached image.
@@ -87,11 +87,15 @@ async fn update(
 ) -> ApiResult<Json<OwnAvatarReceipt>> {
     c.require(Some(&a), "admin")?;
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_avatar_request");
-    if input.jpeg.len() > MAX_BASE64 {
+    let (encoded, png) = match input {
+        OwnAvatarRequest::Jpeg(s) => (s, false),
+        OwnAvatarRequest::Png(s) => (s, true),
+    };
+    if encoded.len() > MAX_BASE64 {
         return Err(invalid());
     }
-    let bytes = STANDARD.decode(input.jpeg).map_err(|_| invalid())?;
-    if !Core::valid_own_avatar(&bytes) {
+    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    if bytes.starts_with(b"\x89PNG") != png || !Core::valid_own_avatar(&bytes) {
         return Err(invalid());
     }
     app.core.set_own_avatar(&a, bytes).await?;
@@ -151,7 +155,8 @@ mod tests {
         let router = router(core, "0123456789abcdef0123456789abcdef");
         for (len, expected) in [
             (239_236, StatusCode::BAD_REQUEST),
-            (2_200_000, StatusCode::PAYLOAD_TOO_LARGE),
+            (4_194_304, StatusCode::BAD_REQUEST),
+            (4_200_000, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             // A valid-sized body reaches image validation. Zero-filled data is not a JPEG.
             let body = json!({"jpeg":STANDARD.encode(vec![0; len])});
@@ -172,6 +177,11 @@ mod tests {
     #[test]
     fn own_avatar_request_accepts_only_the_image() {
         assert!(serde_json::from_value::<OwnAvatarRequest>(json!({"jpeg":"aQ=="})).is_ok());
+        assert!(serde_json::from_value::<OwnAvatarRequest>(json!({"png":"aQ=="})).is_ok());
+        assert!(
+            serde_json::from_value::<OwnAvatarRequest>(json!({"png":"aQ==","jpeg":"aQ=="}))
+                .is_err()
+        );
         assert!(serde_json::from_value::<OwnAvatarRequest>(
             json!({"jpeg":"aQ==","userName":"other"})
         )

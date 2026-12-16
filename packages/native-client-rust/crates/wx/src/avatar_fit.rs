@@ -107,7 +107,7 @@ fn fit_image(
 
 pub(crate) fn for_upload(file: &Path, fit: Option<&str>) -> Result<Vec<u8>> {
     let data = private_input(file, INPUT_BYTES)?;
-    if fit.is_none() && Core::valid_own_avatar(&data) {
+    if fit.is_none() && data.starts_with(b"\xff\xd8") && Core::valid_own_avatar(&data) {
         return Ok(data);
     }
     fit_image(file, &data, fit, 2048, 256 * 1024)
