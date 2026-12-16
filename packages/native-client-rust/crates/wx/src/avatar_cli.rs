@@ -36,7 +36,7 @@ pub(super) async fn upload(
     let body = if raw_png {
         let data = private_input(file, Core::MAX_OWN_AVATAR_BYTES as u64)?;
         anyhow::ensure!(fit.is_none() && data.starts_with(b"\x89PNG") && Core::valid_own_avatar(&data),
-            "expected a square still PNG up to 4096 px and 4 MiB; no conversion or upload attempted");
+            "expected a square still PNG up to 4096 px and 64 MiB; no conversion or upload attempted");
         eprintln!(
             "avatar_input format=png bytes={} sha256={:x}",
             data.len(),
@@ -57,7 +57,7 @@ pub(super) async fn upload(
             &r.path("profile/avatar")?,
             Some(body),
             None,
-            Duration::from_secs(300),
+            Duration::from_secs(if raw_png { 3600 } else { 300 }),
         )
         .await
         .context("avatar update not confirmed; check the account before any further action")?;

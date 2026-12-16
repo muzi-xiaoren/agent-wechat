@@ -156,7 +156,8 @@ mod tests {
         for (len, expected) in [
             (239_236, StatusCode::BAD_REQUEST),
             (4_194_304, StatusCode::BAD_REQUEST),
-            (4_200_000, StatusCode::PAYLOAD_TOO_LARGE),
+            (67_108_864, StatusCode::BAD_REQUEST),
+            (67_110_000, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             // A valid-sized body reaches image validation. Zero-filled data is not a JPEG.
             let body = json!({"jpeg":STANDARD.encode(vec![0; len])});

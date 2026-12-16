@@ -29,7 +29,7 @@ pub(crate) enum AccountCommand {
         /// For non-square inputs choose pad, center, top, bottom, left, right or X,Y,SIZE.
         #[arg(long)]
         fit: Option<String>,
-        /// Lab only. Send the original square PNG without cropping or conversion (up to 4 MiB).
+        /// Lab only. Send the original square PNG without cropping or conversion (up to 64 MiB).
         #[arg(long, conflicts_with = "fit")]
         raw_png: bool,
         /// Repeat the selected account ID to confirm a real profile change.

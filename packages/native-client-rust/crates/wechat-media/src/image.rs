@@ -218,7 +218,7 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageInspection> {
     })
 }
 
-fn inspect_png(bytes: &[u8]) -> Result<ImageInspection> {
+pub(crate) fn inspect_png(bytes: &[u8]) -> Result<ImageInspection> {
     ensure!(png_has_end_chunk(bytes), "png_trailer_missing");
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_STILL_EDGE);

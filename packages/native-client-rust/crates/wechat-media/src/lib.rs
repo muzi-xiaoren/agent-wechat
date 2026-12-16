@@ -58,3 +58,9 @@ pub fn inspect_image(bytes: &[u8]) -> anyhow::Result<ImageInspection> {
     }
     image::inspect_standard_image(bytes)
 }
+
+/// Lab only. Keep the common 16 MiB image policy unchanged outside avatar uploads.
+pub fn inspect_avatar_lab_png(bytes: &[u8]) -> anyhow::Result<ImageInspection> {
+    anyhow::ensure!(bytes.len() <= 64 * 1024 * 1024, "image_size_limit");
+    image::inspect_png(bytes)
+}

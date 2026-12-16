@@ -92,17 +92,25 @@ impl AvatarUpload {
 
 impl NativeClient {
     /// Local size limit for one profile image, independent of the request chunk size.
-    pub const MAX_OWN_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+    pub const MAX_OWN_AVATAR_BYTES: usize = 64 * 1024 * 1024;
 
     /// Check the local image policy before starting an upload.
     pub fn valid_own_avatar(bytes: &[u8]) -> bool {
-        bytes.len() <= Self::MAX_OWN_AVATAR_BYTES
-            && wechat_media::inspect_image(bytes).is_ok_and(|info| {
-                (info.content_type == "image/jpeg"
-                    || (info.content_type == "image/png" && static_png(bytes)))
-                    && info.width == info.height
-                    && info.width <= 4096
-            })
+        if bytes.len() > Self::MAX_OWN_AVATAR_BYTES {
+            return false;
+        }
+        let inspection = if bytes.starts_with(b"\x89PNG") {
+            if !static_png(bytes) {
+                return false;
+            }
+            wechat_media::inspect_avatar_lab_png(bytes)
+        } else {
+            if bytes.len() > 4 * 1024 * 1024 || !bytes.starts_with(b"\xff\xd8") {
+                return false;
+            }
+            wechat_media::inspect_image(bytes)
+        };
+        inspection.is_ok_and(|info| info.width == info.height && info.width <= 4096)
     }
 
     /// Submit a square JPEG or lab PNG, checking the guard once before the first piece.
@@ -298,7 +306,9 @@ mod tests {
     #[test]
     fn avatar_lab_offsets() {
         for chunk in [8192, CHUNK, 60000] {
-            for total in [262144, 524288, 1048576, 2097152, 4194304] {
+            for total in [
+                262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864,
+            ] {
                 let mut upload = AvatarUpload {
                     bytes: vec![1; total],
                     hash: String::new(),
