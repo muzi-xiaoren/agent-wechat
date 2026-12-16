@@ -8,6 +8,7 @@ struct AvatarUpload {
     bytes: Vec<u8>,
     hash: String,
     offset: usize,
+    chunk: usize,
 }
 
 impl AvatarUpload {
@@ -20,11 +21,12 @@ impl AvatarUpload {
             hash: hex::encode(crate::crypto::md5(&bytes)),
             bytes,
             offset: 0,
+            chunk: CHUNK,
         })
     }
 
     fn end(&self) -> usize {
-        (self.offset + CHUNK).min(self.bytes.len())
+        (self.offset + self.chunk).min(self.bytes.len())
     }
 
     fn encode(&self, base: &[u8]) -> Result<Vec<u8>> {
@@ -60,13 +62,13 @@ impl AvatarUpload {
 
 impl NativeClient {
     /// Local size limit for one profile image, independent of the request chunk size.
-    pub const MAX_OWN_AVATAR_BYTES: usize = 256 * 1024;
+    pub const MAX_OWN_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
     /// Check the local image policy before starting an upload.
     pub fn valid_own_avatar(bytes: &[u8]) -> bool {
         bytes.len() <= Self::MAX_OWN_AVATAR_BYTES
             && wechat_media::inspect_image(bytes).is_ok_and(|info| {
-                info.content_type == "image/jpeg" && info.width == info.height && info.width <= 2048
+                info.content_type == "image/jpeg" && info.width == info.height && info.width <= 4096
             })
     }
 
@@ -77,6 +79,12 @@ impl NativeClient {
         F: FnOnce() -> Result<()> + crate::transport::MaybeSend + 'static,
     {
         let mut upload = AvatarUpload::new(image)?;
+        upload.chunk = match std::env::var("WX_AVATAR_LAB_CHUNK").as_deref() {
+            Ok("8192") => 8192,
+            Ok("30000") | Err(std::env::VarError::NotPresent) => CHUNK,
+            Ok("60000") => 60000,
+            _ => anyhow::bail!("unsupported lab chunk"),
+        };
         let mut guard = Some(before_submit);
         let transport = self.transport.clone();
         let options = self.options.clone();
@@ -86,6 +94,14 @@ impl NativeClient {
             let result = async {
                 loop {
                     let base = crate::wire::base_request(&parts.state.device, parts.state.uin, 0)?;
+                    let start = std::time::Instant::now();
+                    let offset = upload.offset;
+                    eprintln!(
+                        "avatar_lab total={} offset={} end={}",
+                        upload.bytes.len(),
+                        offset,
+                        upload.end()
+                    );
                     let request = Zeroizing::new(upload.encode(&base)?);
                     let reply = Self::async_authenticated_rpc_step(
                         &options,
@@ -101,7 +117,14 @@ impl NativeClient {
                         || guard.take().map_or(Ok(()), |check| check()),
                     )
                     .await?;
-                    if upload.accept(&reply)? {
+                    let done = upload.accept(&reply)?;
+                    eprintln!(
+                        "avatar_ack offset={} next={} elapsed_ms={}",
+                        offset,
+                        upload.offset,
+                        start.elapsed().as_millis()
+                    );
+                    if done {
                         return Ok(());
                     }
                 }
@@ -161,6 +184,7 @@ mod tests {
             bytes: vec![0; 100],
             hash: String::new(),
             offset: 0,
+            chunk: CHUNK,
         };
         for bad in [
             &ok[..6],
@@ -197,6 +221,30 @@ mod tests {
             p::uint(3, next as u64),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn avatar_lab_offsets() {
+        for chunk in [8192, CHUNK, 60000] {
+            for total in [262144, 524288, 1048576, 2097152] {
+                let mut upload = AvatarUpload {
+                    bytes: vec![1; total],
+                    hash: String::new(),
+                    offset: 0,
+                    chunk,
+                };
+                for offset in (0..total).step_by(chunk) {
+                    let next = (offset + chunk).min(total);
+                    let request = upload.encode(b"base").unwrap();
+                    let fields = p::decode(&request).unwrap();
+                    assert_eq!(
+                        p::unbuffer(p::data(&fields, 5).unwrap()).unwrap().len(),
+                        next - offset
+                    );
+                    assert_eq!(upload.accept(&ack(total, next)).unwrap(), next == total);
+                }
+            }
+        }
     }
 
     #[test]

@@ -121,7 +121,7 @@ pub(crate) fn preview(
     kib: u32,
 ) -> Result<Value> {
     anyhow::ensure!(
-        (1..=2048).contains(&edge) && (1..=256).contains(&kib),
+        (1..=4096).contains(&edge) && (1..=2048).contains(&kib),
         "invalid edge or max-kib"
     );
     let f = wechat_platform::OpenOptions::new()

@@ -35,7 +35,7 @@ pub(super) async fn upload(
     let jpeg = avatar_fit::for_upload(file, fit)?;
     anyhow::ensure!(
         Core::valid_own_avatar(&jpeg),
-        "expected a square JPEG up to 2048 pixels and 256 KiB"
+        "expected a square JPEG up to 4096 pixels and 2 MiB"
     );
     let body = json!({"jpeg":STANDARD.encode(jpeg)});
     let result = r

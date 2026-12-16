@@ -68,7 +68,7 @@ async fn backup(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OwnAvatarRequest {
-    /// Square JPEG as standard base64, at most 256 KiB decoded.
+    /// Square JPEG as standard base64, at most 2 MiB decoded.
     jpeg: String,
 }
 
@@ -151,7 +151,7 @@ mod tests {
         let router = router(core, "0123456789abcdef0123456789abcdef");
         for (len, expected) in [
             (239_236, StatusCode::BAD_REQUEST),
-            (300_000, StatusCode::PAYLOAD_TOO_LARGE),
+            (2_200_000, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             // A valid-sized body reaches image validation. Zero-filled data is not a JPEG.
             let body = json!({"jpeg":STANDARD.encode(vec![0; len])});
