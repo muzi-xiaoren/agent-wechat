@@ -10688,7 +10688,7 @@
             "type": "string"
           },
           "jpeg": {
-            "description": "Square JPEG as standard base64, at most 30,000 decoded bytes.",
+            "description": "Square JPEG as standard base64, at most 256 KiB decoded.",
             "type": "string"
           }
         },

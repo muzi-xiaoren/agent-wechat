@@ -1,4 +1,4 @@
-# Public API of the wechat-calls crate (default features, x86_64-unknown-linux-gnu). Generated from rustdoc JSON; do not edit.
+# Public API of the wechat-calls crate (default features, aarch64-apple-darwin). Generated from rustdoc JSON; do not edit.
 # Run `pnpm interfaces` after changing the crate. Format: ITEM | SIGNATURE | DOC SUMMARY
 const wechat_calls::opus::MAX_OPUS_PACKET_BYTES | usize | Local allocation/input budget for a single raw Opus packet.
 const wechat_calls::opus::RAW_OPUS_V1_MAGIC | &[u8; 13] | Header magic for WeChat's `#!OPUS_RAW_V1` length-prefixed Opus voice container.
