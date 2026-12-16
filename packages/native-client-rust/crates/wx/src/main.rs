@@ -1542,13 +1542,7 @@ impl Remote {
                 let retry = self.response_with_revision(method, older, body, key, left, revision);
                 return Box::pin(retry).await;
             }
-            let error_code = error["error"]["code"].as_str().unwrap_or("request_failed");
-            let exit = outcome::daemon_failure_exit(code.as_u16(), error_code);
-            return Err(failure(
-                exit,
-                error_code,
-                &format!("daemon request failed ({code}): {error_code}"),
-            ));
+            return Err(outcome::daemon_failure(code, &error));
         }
         Ok(response)
     }
@@ -1768,6 +1762,10 @@ async fn serve(
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid profile format key"))?;
         options = options.profile_format_key(key);
+    }
+    if let Some(seconds) = config.session_renewal_seconds {
+        let interval = (seconds > 0).then(|| std::time::Duration::from_secs(seconds));
+        options = options.session_renewal(interval);
     }
     if let Some(address) = config.network_listen {
         let certificate = private_input(config.tls_cert_file.as_deref().unwrap(), 64 * 1024)?;

@@ -802,7 +802,20 @@ response MediaJob.updatedAt | string, required | When the job last changed, as a
 response MessageArticle | object | An Official Account article as Markdown.
 response MessageArticle.accountName | string, nullable | Name of the Official Account that published the article. Omitted when the page names none.
 response MessageArticle.author | string, nullable | Author named on the article. Omitted when the page names none.
-response MessageArticle.markdown | string, required | The article body as Markdown: headings, paragraphs, emphasis, links, lists, quotes, code blocks, simple tables and images by address. Scripts, styles and embedded players are left out.
+response MessageArticle.markdown | string, required | The article body as Markdown: headings, paragraphs, emphasis, links, lists, quotes, code blocks, simple tables and images by address. Scripts, styles and embedded players are left out; may be empty for a media-only article (see `media`).
+response MessageArticle.media | array of object | Visible media items declared in `#js_content` in document order: images, videos, embedded players and ID-only media references. Omitted when the article has none.
+response MessageArticle.media[] | object | One visible media item declared in an Official Account article's body (`#js_content`), in document order. Contains only metadata declared in the HTML; never requests media or synthesizes playback addresses.
+response MessageArticle.media[].alt | string, nullable | Alternative text declared on an image (`alt`), if non-empty.
+response MessageArticle.media[].durationSeconds | integer, nullable, min 0, format uint32 | Declared playback duration in whole seconds, when the element specifies one.
+response MessageArticle.media[].format | string, nullable | Declared image or media format (for example `gif`, `png`, `jpeg`, `webp`, `mp4`, `mp3`), when the element or its URL declares one.
+response MessageArticle.media[].height | integer, nullable, min 0, format uint32 | Declared pixel height, when the element specifies a positive integer pixel height.
+response MessageArticle.media[].kind | string, required, values image|video|audio | Whether this item is an image, video, or audio entry.
+response MessageArticle.media[].mediaId | string, nullable | Media identifier declared on the element (such as `voice_encode_fileid`, `vid`, `mid`, or `data-mpvid`), if any.
+response MessageArticle.media[].posterUrl | string, nullable | Normalized `http://` or `https://` poster or cover image URL declared on the element.
+response MessageArticle.media[].sourceKind | string, required, values direct|player|reference | Whether `url` is a direct media resource, an embedded player, or absent (`reference`).
+response MessageArticle.media[].title | string, nullable | Title or name declared on the media element, if non-empty.
+response MessageArticle.media[].url | string, nullable | Normalized `http://` or `https://` media or player URL declared on the element. Omitted when the page gives only a media ID.
+response MessageArticle.media[].width | integer, nullable, min 0, format uint32 | Declared pixel width, when the element specifies a positive integer pixel width.
 response MessageArticle.publishedAt | string, nullable | When the article was published, as an RFC 3339 time. Omitted when the page does not say.
 response MessageArticle.title | string, required | Article title. Empty when the page has none.
 response MessageArticle.url | string, required | The article's address as the message carries it.
@@ -1635,7 +1648,7 @@ response NativeMessage.mentions.self | boolean, required, nullable | True when t
 response NativeMessage.mentions.source | string, required, nullable | Where the mentions were read from, currently `msgsource.atuserlist`. Null when there is no source, for example when `state` is `unknown`.
 response NativeMessage.mentions.state | string, required | `known` when the mention list was read, `unknown` when it is missing or cannot be parsed. When unknown, `userIds` is empty and the flags are null.
 response NativeMessage.mentions.userIds | array of string, required | IDs of the members mentioned by name, not counting the mention-everyone marker (see `all`).
-response NativeMessage.quote | object, required, nullable | The message this one replies to, when it is a quote reply. Null otherwise.
+response NativeMessage.quote | object, required, nullable | The message this one replies to: for a quote reply, and for a photo, voice note, video or sticker sent as a reply when the original is found in the same chat. Null otherwise.
 response NativeMessage.quote.appMessageType | integer, required, nullable, format int32 | App subtype of the quoted message when it is an app message (type 49), such as 5 for a link. Null for other messages.
 response NativeMessage.quote.direction | string, required, nullable | `outgoing` when the quoted message was sent by this account and `incoming` when someone else sent it. Null when that cannot be told.
 response NativeMessage.quote.embeddedImage | boolean, required, nullable | True when the reply carries the quoted image, so it can be downloaded through the reply's media routes.
@@ -1724,7 +1737,7 @@ response NativeMessage.quote.embeddedSummary[split_bill].title | string, nullabl
 response NativeMessage.quote.embeddedSummary[transfer].recipientId | string, nullable, when kind transfer | Targeted recipient username when explicitly carried on the transfer payload.
 response NativeMessage.quote.embeddedSummary[transfer].status | string, required, values pending|pending_delayed|accepted|accepted_delayed|rejected|expired|unknown, when kind transfer | Status recorded on this transfer message row.
 response NativeMessage.quote.embeddedText | string, required, nullable | Readable text of the quoted message, taken from the reply. Null when there is none.
-response NativeMessage.quote.senderId | string, required, nullable | ID of the quoted message's sender, when the reply says who it was.
+response NativeMessage.quote.senderId | string, required, nullable | ID of the quoted message's sender: from the reply when it says who it was, or from the saved original for a photo, voice note, video or sticker reply.
 response NativeMessage.quote.senderName | string, nullable | Sender's display name carried inside the reply, when supplied by WeChat.
 response NativeMessage.quote.serverId | string, required | WeChat's ID of the quoted message, as a string.
 response NativeMessage.quote.state | string, required, nullable | How much of the quote could be shown: `embedded` when the reply carries readable content, `missing` when it carries none, `unsupported` for a kind of message that cannot be shown as a quote, and `recalled` when the original was recalled and its content is hidden.
@@ -1873,7 +1886,7 @@ response NativeMessagePage.items[]<NativeMessage>.mentions.self | boolean, requi
 response NativeMessagePage.items[]<NativeMessage>.mentions.source | string, required, nullable | Where the mentions were read from, currently `msgsource.atuserlist`. Null when there is no source, for example when `state` is `unknown`.
 response NativeMessagePage.items[]<NativeMessage>.mentions.state | string, required | `known` when the mention list was read, `unknown` when it is missing or cannot be parsed. When unknown, `userIds` is empty and the flags are null.
 response NativeMessagePage.items[]<NativeMessage>.mentions.userIds | array of string, required | IDs of the members mentioned by name, not counting the mention-everyone marker (see `all`).
-response NativeMessagePage.items[]<NativeMessage>.quote | object, required, nullable | The message this one replies to, when it is a quote reply. Null otherwise.
+response NativeMessagePage.items[]<NativeMessage>.quote | object, required, nullable | The message this one replies to: for a quote reply, and for a photo, voice note, video or sticker sent as a reply when the original is found in the same chat. Null otherwise.
 response NativeMessagePage.items[]<NativeMessage>.quote.appMessageType | integer, required, nullable, format int32 | App subtype of the quoted message when it is an app message (type 49), such as 5 for a link. Null for other messages.
 response NativeMessagePage.items[]<NativeMessage>.quote.direction | string, required, nullable | `outgoing` when the quoted message was sent by this account and `incoming` when someone else sent it. Null when that cannot be told.
 response NativeMessagePage.items[]<NativeMessage>.quote.embeddedImage | boolean, required, nullable | True when the reply carries the quoted image, so it can be downloaded through the reply's media routes.
@@ -1962,7 +1975,7 @@ response NativeMessagePage.items[]<NativeMessage>.quote.embeddedSummary[split_bi
 response NativeMessagePage.items[]<NativeMessage>.quote.embeddedSummary[transfer].recipientId | string, nullable, when kind transfer | Targeted recipient username when explicitly carried on the transfer payload.
 response NativeMessagePage.items[]<NativeMessage>.quote.embeddedSummary[transfer].status | string, required, values pending|pending_delayed|accepted|accepted_delayed|rejected|expired|unknown, when kind transfer | Status recorded on this transfer message row.
 response NativeMessagePage.items[]<NativeMessage>.quote.embeddedText | string, required, nullable | Readable text of the quoted message, taken from the reply. Null when there is none.
-response NativeMessagePage.items[]<NativeMessage>.quote.senderId | string, required, nullable | ID of the quoted message's sender, when the reply says who it was.
+response NativeMessagePage.items[]<NativeMessage>.quote.senderId | string, required, nullable | ID of the quoted message's sender: from the reply when it says who it was, or from the saved original for a photo, voice note, video or sticker reply.
 response NativeMessagePage.items[]<NativeMessage>.quote.senderName | string, nullable | Sender's display name carried inside the reply, when supplied by WeChat.
 response NativeMessagePage.items[]<NativeMessage>.quote.serverId | string, required | WeChat's ID of the quoted message, as a string.
 response NativeMessagePage.items[]<NativeMessage>.quote.state | string, required, nullable | How much of the quote could be shown: `embedded` when the reply carries readable content, `missing` when it carries none, `unsupported` for a kind of message that cannot be shown as a quote, and `recalled` when the original was recalled and its content is hidden.
@@ -2387,7 +2400,7 @@ response NativeTransferPage.items[].message.mentions.self | boolean, required, n
 response NativeTransferPage.items[].message.mentions.source | string, required, nullable | Where the mentions were read from, currently `msgsource.atuserlist`. Null when there is no source, for example when `state` is `unknown`.
 response NativeTransferPage.items[].message.mentions.state | string, required | `known` when the mention list was read, `unknown` when it is missing or cannot be parsed. When unknown, `userIds` is empty and the flags are null.
 response NativeTransferPage.items[].message.mentions.userIds | array of string, required | IDs of the members mentioned by name, not counting the mention-everyone marker (see `all`).
-response NativeTransferPage.items[].message.quote | object, required, nullable | The message this one replies to, when it is a quote reply. Null otherwise.
+response NativeTransferPage.items[].message.quote | object, required, nullable | The message this one replies to: for a quote reply, and for a photo, voice note, video or sticker sent as a reply when the original is found in the same chat. Null otherwise.
 response NativeTransferPage.items[].message.quote.appMessageType | integer, required, nullable, format int32 | App subtype of the quoted message when it is an app message (type 49), such as 5 for a link. Null for other messages.
 response NativeTransferPage.items[].message.quote.direction | string, required, nullable | `outgoing` when the quoted message was sent by this account and `incoming` when someone else sent it. Null when that cannot be told.
 response NativeTransferPage.items[].message.quote.embeddedImage | boolean, required, nullable | True when the reply carries the quoted image, so it can be downloaded through the reply's media routes.
@@ -2476,7 +2489,7 @@ response NativeTransferPage.items[].message.quote.embeddedSummary[split_bill].ti
 response NativeTransferPage.items[].message.quote.embeddedSummary[transfer].recipientId | string, nullable, when kind transfer | Targeted recipient username when explicitly carried on the transfer payload.
 response NativeTransferPage.items[].message.quote.embeddedSummary[transfer].status | string, required, values pending|pending_delayed|accepted|accepted_delayed|rejected|expired|unknown, when kind transfer | Status recorded on this transfer message row.
 response NativeTransferPage.items[].message.quote.embeddedText | string, required, nullable | Readable text of the quoted message, taken from the reply. Null when there is none.
-response NativeTransferPage.items[].message.quote.senderId | string, required, nullable | ID of the quoted message's sender, when the reply says who it was.
+response NativeTransferPage.items[].message.quote.senderId | string, required, nullable | ID of the quoted message's sender: from the reply when it says who it was, or from the saved original for a photo, voice note, video or sticker reply.
 response NativeTransferPage.items[].message.quote.senderName | string, nullable | Sender's display name carried inside the reply, when supplied by WeChat.
 response NativeTransferPage.items[].message.quote.serverId | string, required | WeChat's ID of the quoted message, as a string.
 response NativeTransferPage.items[].message.quote.state | string, required, nullable | How much of the quote could be shown: `embedded` when the reply carries readable content, `missing` when it carries none, `unsupported` for a kind of message that cannot be shown as a quote, and `recalled` when the original was recalled and its content is hidden.

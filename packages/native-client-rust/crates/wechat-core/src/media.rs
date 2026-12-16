@@ -44,7 +44,7 @@ mod download;
 pub(crate) mod images;
 #[cfg(test)]
 use images::{decode_send_image, image_decode_error};
-pub(crate) use images::{fit_jpeg, image_variants};
+pub(crate) use images::{fit_jpeg, image_variants, ImageVariantSizing};
 #[path = "media_identity.rs"]
 mod identity;
 #[path = "media_listing.rs"]
@@ -227,7 +227,7 @@ impl Drop for UploadMaterial {
 struct ImageUploadReceipt {
     #[serde(flatten)]
     uploaded: UploadedImage,
-    // The existing CDN carrier also uploads a compact original for standard sends.
+    // Standard sends uploaded before the official recipe also carried a compact original.
     // Keep that operational receipt for readback/recovery, but never advertise or
     // project it as a message asset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,12 +317,6 @@ struct SendPlan {
     /// The set this image or video is shown in, when it is an item of a batch sent as a set.
     #[serde(default)]
     media_group: Option<wechat_protocol::media_send::MediaGroup>,
-}
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub(crate) enum ImageVariantSizing {
-    #[default]
-    Legacy,
-    DownscaleOnly,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct CompletedUploadReuse {
@@ -2150,39 +2144,6 @@ fn channels_download_failure(error: &anyhow::Error) -> Option<serde_json::Value>
         "decodedBox": facts.decoded_box,
     }))
 }
-fn cdn_download_failure(error: &anyhow::Error) -> Option<serde_json::Value> {
-    use wechat_protocol::media::{LargeFileDownloadError, SourceEvidence};
-    if let Some(mismatch) = video_representation_mismatch(error) {
-        let evidence = |value: Option<SourceEvidence>| {
-            value.map(|value| {
-                json!({
-                    "matchesAdvertised": value.matches_advertised,
-                    "matchesDelivered": value.matches_delivered,
-                })
-            })
-        };
-        return Some(json!({
-            "kind": "video_representation_mismatch",
-            "advertisedBytes": mismatch.advertised_bytes,
-            "deliveredBytes": mismatch.delivered_bytes,
-            "advertisedDigestMatches": mismatch.advertised_digest_matches,
-            "substituteftype": mismatch.substituted_filetype,
-            "istrans": mismatch.istrans,
-            "videoformat": mismatch.videoformat,
-            "rawfilesize": evidence(mismatch.rawfilesize),
-            "rawfilemd5": evidence(mismatch.rawfilemd5),
-        }));
-    }
-    let failure = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<LargeFileDownloadError>())?;
-    Some(match failure {
-        LargeFileDownloadError::UnknownField => json!({"kind":"unknown_field"}),
-        LargeFileDownloadError::FixedControlMismatch { control, actual } => {
-            json!({"kind":"fixed_control_mismatch","field":control.field_name(),"actual":actual})
-        }
-    })
-}
 /// Where a large-file CDN upload stopped: request, block, attempts, server
 /// retries and a fixed cause. No server text, addresses, keys or file data.
 fn cdn_upload_failure(error: &anyhow::Error) -> Option<serde_json::Value> {
@@ -2339,8 +2300,8 @@ fn profile_failure_diagnostic(error: &anyhow::Error) -> Option<serde_json::Value
 
 #[path = "media_error_codes.rs"]
 mod error_codes;
-use error_codes::classified_chain_codes;
 pub(crate) use error_codes::classify_error;
+use error_codes::{cdn_download_failure, classified_chain_codes};
 fn validate_destination(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
@@ -2368,7 +2329,7 @@ fn received_video_variant(
 ) -> Option<MediaVariant> {
     let ordinary = media
         .substituted_filetype
-        .is_none_or(|v| v == quality.filetype());
+        .is_none_or(|v| v == 0 || v == quality.filetype());
     let observed_normal = kind == MediaKind::Video
         && variant == MediaVariant::Normal
         && quality == MediaQuality::Video
@@ -3151,6 +3112,9 @@ pub(crate) fn video_thumbnail_file(
 #[cfg(test)]
 #[path = "media_concurrency_tests.rs"]
 mod concurrency_tests;
+#[cfg(test)]
+#[path = "media_download_failure_tests.rs"]
+mod download_failure_tests;
 #[cfg(test)]
 #[path = "media_plan_compaction_tests.rs"]
 mod plan_compaction_tests;
@@ -5250,8 +5214,9 @@ mod tests {
             .write_to(&mut source, image::ImageFormat::Png)
             .unwrap();
         let raw = source.into_inner();
-        let (a, b, c) =
-            image_variants(&raw, None, None, sizing, ImageSendQuality::Standard).unwrap();
+        let (a, b, c) = image_variants(&raw, None, None, sizing, ImageSendQuality::Standard)
+            .unwrap()
+            .parts();
         assert!(image_variants(&a, Some(raw), None, sizing, ImageSendQuality::Standard).is_err());
         assert!(image_variants(
             &a,
@@ -5293,7 +5258,8 @@ mod tests {
             ImageVariantSizing::DownscaleOnly,
             ImageSendQuality::Standard,
         )
-        .unwrap();
+        .unwrap()
+        .parts();
         let original_size = wechat_protocol::media::inspect_image(&original).unwrap();
         assert!(original_size.width <= 422 && original_size.height <= 415);
         PreparedImageUpload::with_material(
@@ -5336,6 +5302,7 @@ mod tests {
             ImageSendQuality::Original,
         )
         .unwrap()
+        .parts()
     }
     #[test]
     fn original_image_quality_sends_a_large_jpeg_unchanged() {
@@ -5357,7 +5324,8 @@ mod tests {
             ImageVariantSizing::DownscaleOnly,
             ImageSendQuality::Standard,
         )
-        .unwrap();
+        .unwrap()
+        .parts();
         assert!(compact.len() <= 65520 && compact != source);
     }
     #[test]
@@ -5427,7 +5395,8 @@ mod tests {
             plan.image_variant_sizing,
             ImageSendQuality::Standard,
         )
-        .unwrap();
+        .unwrap()
+        .parts();
         for (bytes, dimensions) in [
             (&original, (1280, 960)),
             (&standard, (640, 480)),
@@ -5456,7 +5425,8 @@ mod tests {
                 ImageVariantSizing::DownscaleOnly,
                 ImageSendQuality::Standard,
             )
-            .unwrap();
+            .unwrap()
+            .parts();
             for (bytes, edge) in [(&original, 1280), (&standard, 640), (&thumbnail, 160)] {
                 let inspected = wechat_protocol::media::inspect_image(bytes).unwrap();
                 assert!(inspected.width <= edge && inspected.height <= edge);
@@ -5513,7 +5483,8 @@ mod tests {
             ImageVariantSizing::DownscaleOnly,
             ImageSendQuality::Standard,
         )
-        .unwrap();
+        .unwrap()
+        .parts();
         wechat_protocol::media::inspect_image(&original).unwrap();
     }
     #[test]
@@ -5530,7 +5501,8 @@ mod tests {
             ImageVariantSizing::DownscaleOnly,
             ImageSendQuality::Standard,
         )
-        .unwrap();
+        .unwrap()
+        .parts();
         assert_eq!(source, original);
         for variant in [&standard, &thumbnail] {
             let size = wechat_protocol::media::inspect_image(variant).unwrap();
@@ -6508,6 +6480,13 @@ mod tests {
             fn upload_image(
                 &self,
                 _prepared: &wechat_protocol::media::PreparedImageUpload,
+                _progress: crate::upstream::media::Progress<'_>,
+            ) -> Result<wechat_protocol::media::UploadedImage> {
+                bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
+            }
+            fn upload_standard_image(
+                &self,
+                _prepared: &wechat_protocol::media::PreparedStandardImageUpload,
                 _progress: crate::upstream::media::Progress<'_>,
             ) -> Result<wechat_protocol::media::UploadedImage> {
                 bail!(codes::UNSUPPORTED_SIMULATOR_OPERATION)
