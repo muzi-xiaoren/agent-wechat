@@ -73,6 +73,7 @@ pub(crate) fn payloads() -> Vec<Payload> {
         declared_elsewhere::<wechat_core::MomentNoticeRemoved>(),
         payload::<wechat_core::MomentNoticeReadEvent>(),
         payload::<wechat_core::MomentFeedUpdatedEvent>(),
+        payload::<wechat_core::MomentDeletedEvent>(),
         payload::<wechat_core::MomentFeedReadEvent>(),
     ]
 }

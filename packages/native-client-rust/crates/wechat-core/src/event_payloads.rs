@@ -459,6 +459,18 @@ impl EventPayload for MomentNoticeReadEvent {
     const KIND: EventKind = EventKind::MomentNoticeRead;
 }
 
+/// Data of `moment.deleted`. A fetched post carried an explicit deletion
+/// flag. Missing posts and refused reads do not establish deletion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentDeletedEvent {
+    /// Post ID written in decimal.
+    pub moment_id: String,
+}
+impl EventPayload for MomentDeletedEvent {
+    const KIND: EventKind = EventKind::MomentDeleted;
+}
+
 /// Data of `moment_feed.updated`: Moments sync observed a newer unread friend
 /// post (`SnsTopItem_1`). WeChat coalesces multiple friend posts between syncs
 /// into only the latest post and does not deliver them into `SnsTimeLine`, so

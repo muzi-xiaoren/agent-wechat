@@ -6103,7 +6103,7 @@ markdown: string,
  * embedded players and ID-only media references. Omitted when the article has none.
  */
 media?: Array<ArticleMedia>, };
-export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "moment_feed.updated" | "moment_feed.read" | "account.push" | "projection.blocked" | "group.refresh_blocked";
+export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "moment_feed.updated" | "moment.deleted" | "moment_feed.read" | "account.push" | "projection.blocked" | "group.refresh_blocked";
 export type MessageDirection = "incoming" | "outgoing";
 export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded";
 export type ContactChangeSource = "remote_sync" | "openim";
@@ -6680,6 +6680,11 @@ authorName: string | null,
  * Creation time of that latest post in Unix seconds.
  */
 createdAt: bigint, };
+export type MomentDeletedEvent = {
+/**
+ * Post ID written in decimal.
+ */
+momentId: string, };
 export type MomentFeedReadEvent = {
 /**
  * Where the read came from: `local` or `remote`.
@@ -6721,6 +6726,7 @@ export type NativeEventDataMap = {
   "moment_notice.removed": MomentNoticeRemoved;
   "moment_notice.read": MomentNoticeReadEvent;
   "moment_feed.updated": MomentFeedUpdatedEvent;
+  "moment.deleted": MomentDeletedEvent;
   "moment_feed.read": MomentFeedReadEvent;
 };
 /** An event kind documented for consumers, with a typed payload. */
@@ -6732,6 +6738,6 @@ export type NativeEventOf<K extends NativeConsumerEventKind> = Omit<NativeEvent,
 /** A `NativeEvent` of a kind this SDK knows, which narrows on `kind`. */
 export type NativeKnownEvent = { [K in NativeConsumerEventKind]: NativeEventOf<K> }[NativeConsumerEventKind] | (Omit<NativeEvent, "kind"> & { kind: NativeDiagnosticEventKind });
 /** Every consumer event kind. */
-export const NATIVE_CONSUMER_EVENT_KINDS = ["message.committed", "message.updated", "message.recalled", "thread.updated", "thread.read-state", "group.updated", "contact.updated", "friend_request.updated", "contacts.labels.updated", "account.updated", "account.connection", "account.settings_updated", "operation.updated", "send.updated", "job.updated", "media.ready", "favorites.sync", "sticker-collections.changed", "metadata.changed", "moment_notice.committed", "moment_notice.removed", "moment_notice.read", "moment_feed.updated", "moment_feed.read"] as const;
+export const NATIVE_CONSUMER_EVENT_KINDS = ["message.committed", "message.updated", "message.recalled", "thread.updated", "thread.read-state", "group.updated", "contact.updated", "friend_request.updated", "contacts.labels.updated", "account.updated", "account.connection", "account.settings_updated", "operation.updated", "send.updated", "job.updated", "media.ready", "favorites.sync", "sticker-collections.changed", "metadata.changed", "moment_notice.committed", "moment_notice.removed", "moment_notice.read", "moment_feed.updated", "moment.deleted", "moment_feed.read"] as const;
 /** Every diagnostic event kind. */
 export const NATIVE_DIAGNOSTIC_EVENT_KINDS = ["account.push", "projection.blocked", "group.refresh_blocked"] as const;

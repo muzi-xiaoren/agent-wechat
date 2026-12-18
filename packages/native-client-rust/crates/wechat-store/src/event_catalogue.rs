@@ -113,6 +113,8 @@ event_kinds! {
     /// A newer friend Moments post was observed in Moments sync; multiple
     /// posts between syncs coalesce to only the latest post.
     MomentFeedUpdated = "moment_feed.updated", Consumer;
+    /// A fetched Moments post carried an explicit deletion flag.
+    MomentDeleted = "moment.deleted", Consumer;
     /// The Moments feed indicator was marked read, here or on another device.
     MomentFeedRead = "moment_feed.read", Consumer;
     /// The persistent connection to WeChat connected or is reconnecting.

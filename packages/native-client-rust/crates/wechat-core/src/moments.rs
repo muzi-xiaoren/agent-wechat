@@ -564,6 +564,14 @@ impl Core {
         // page with `next` null: the official client's handler does the same
         // for every empty accepted reply.
         let found = !objects.is_empty();
+        let announce_deleted = |id: u64| -> Result<()> {
+            let event = crate::MomentDeletedEvent {
+                moment_id: id.to_string(),
+            };
+            self.store
+                .append_event_once(account, &format!("moment-deleted:{id}"), &event)?;
+            Ok(())
+        };
         if detail {
             let Some(row) = rows.first() else {
                 return Ok(Refreshed {
@@ -573,12 +581,16 @@ impl Core {
                 });
             };
             wechat_profile::apply_moment(&location, &keys, row, &options)?;
+            let deleted = objects
+                .iter()
+                .any(|o| o.id == row.tid && o.delete_flag != 0);
+            if deleted {
+                announce_deleted(row.tid)?;
+            }
             return Ok(Refreshed {
                 found,
                 notice: None,
-                deleted: objects
-                    .iter()
-                    .any(|o| o.id == row.tid && o.delete_flag != 0),
+                deleted,
             });
         }
         // A post that could not be read and has no ID cannot be told apart
@@ -613,6 +625,11 @@ impl Core {
         }
         if let Some(below) = extra {
             wechat_profile::apply_moments_page(&location, &keys, timeline, below, &[], &options)?;
+        }
+        for object in &objects {
+            if object.delete_flag != 0 && rows.iter().any(|row| row.tid == object.id) {
+                announce_deleted(object.id)?;
+            }
         }
         // Only a page whose every post was stored may be answered with
         // "unchanged" later: a post kept instead (one that failed to store or

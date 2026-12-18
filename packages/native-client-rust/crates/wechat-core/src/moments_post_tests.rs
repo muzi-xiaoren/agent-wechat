@@ -1165,6 +1165,18 @@ async fn after_the_receipt_expires_an_unlisted_own_post_is_checked_once_per_read
     *server.detail.lock().unwrap() = Detail::Return(1);
     assert!(read(false).await.unwrap().deleted);
     assert_eq!(details(&server), 5);
+    let deleted: Vec<_> = core
+        .store
+        .events("one", 0, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "moment.deleted")
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![serde_json::json!({"momentId": (BIG + 1).to_string()})]
+    );
     // WeChat returns the post: it is not deleted, and is stored again.
     *server.detail.lock().unwrap() = Detail::Return(0);
     let live = read(false).await.unwrap();
