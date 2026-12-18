@@ -116,6 +116,8 @@ event metadata.changed.kind | string, required, values contacts|group_catalog|co
 event metadata.changed.profileProjection | string, required, values complete|partial | Whether everything fetched was saved.
 event metadata.changed.receiptId | string, required | ID of the fetch.
 event metadata.changed.recordCount | integer, required, min 0, format uint | How many records were saved.
+event moment.deleted | consumer, data MomentDeletedEvent | A fetched Moments post carried an explicit deletion flag.
+event moment.deleted.momentId | string, required | Post ID written in decimal.
 event moment_feed.read | consumer, data MomentFeedReadEvent | The Moments feed indicator was marked read, here or on another device.
 event moment_feed.read.cleared | boolean, required | Whether the stored feed indicator changed from unread to read.
 event moment_feed.read.origin | string, required, values local|remote | Where the read came from: `local` or `remote`.

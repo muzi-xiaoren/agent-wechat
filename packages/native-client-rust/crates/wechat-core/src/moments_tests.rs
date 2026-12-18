@@ -1163,3 +1163,28 @@ async fn channels_media_serves_cover_and_video_on_demand_without_writing_officia
     let (location, _) = core.profile_location_keys("one").unwrap();
     assert!(!location.root().join("cache").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_friend_deletion_is_announced_once_across_page_refreshes() {
+    let (_temporary, core) = fixture();
+    let good = "<TimelineObject><username>wxid_friend</username><contentDesc>post</contentDesc></TimelineObject>";
+    for _ in 0..2 {
+        let mut removed = server_post(BIG + 2, good);
+        removed.delete_flag = 1;
+        let page = fetched(vec![removed, server_post(BIG + 1, good)], vec![]);
+        core.store_moments("one", "wxid_self", &MomentTimeline::Feed, 0, false, page)
+            .unwrap();
+    }
+    let events: Vec<_> = core
+        .store
+        .events("one", 0, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "moment.deleted")
+        .map(|event| event.data)
+        .collect();
+    assert_eq!(
+        events,
+        vec![serde_json::json!({"momentId": (BIG + 2).to_string()})]
+    );
+}
