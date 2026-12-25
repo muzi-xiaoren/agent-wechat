@@ -1,7 +1,7 @@
 //! `wx moments`: list the feed or one person's album, read one post, save or
 //! download a post's photos or videos, list and mark notices read, like,
-//! unlike, comment on and delete a comment of a post, and publish a post and
-//! delete your own post.
+//! unlike, comment on and delete a comment of a post, publish a post, and pin
+//! or delete your own post.
 use super::*;
 use moments_share_cli::ShareArgs;
 use sha2::{Digest, Sha256};
@@ -26,6 +26,9 @@ pub enum MomentsCommand {
         /// List this WeChat ID's album (your own included) instead of the feed.
         #[arg(long)]
         author: Option<String>,
+        /// List only the posts this person pinned to the top of their album.
+        #[arg(long, requires = "author")]
+        pinned: bool,
         /// Continue below this post ID: the previous page's `next`.
         #[arg(long)]
         before: Option<String>,
@@ -69,6 +72,16 @@ pub enum MomentsCommand {
     /// Download all photos or videos from one or more Moments posts as a raw
     /// file, ZIP archive or extracted directory.
     Download(Box<download::MomentDownloadArgs>),
+    /// Show local Moments feed update indicator and unread interaction notice
+    /// count from the profile without querying WeChat.
+    Status,
+    /// Mark the Moments feed indicator read locally in the profile.
+    Read {
+        /// Optional read-through cutoff in Unix seconds; omit to mark up to the
+        /// latest observed friend post.
+        #[arg(long, value_name = "UNIX_SECONDS")]
+        up_to: Option<u32>,
+    },
     /// List the likes, comments, replies and mentions on your posts and
     /// comments that the Moments sync stored, newest first, or mark all stored
     /// notices read with `read`.
@@ -114,6 +127,16 @@ pub enum MomentsCommand {
         id: String,
         /// Comment ID, from the post's comments.
         comment: String,
+    },
+    /// Pin one of your own posts to the top of your album.
+    Pin {
+        /// Post ID from wx moments list.
+        id: String,
+    },
+    /// Take the pin of one of your own posts away.
+    Unpin {
+        /// Post ID from wx moments list.
+        id: String,
     },
     /// Publish a post. It is sent once: when its outcome is unknown it is
     /// not sent again; check your album before posting again.
@@ -364,6 +387,7 @@ pub(super) async fn run(
         }
         MomentsCommand::List {
             author,
+            pinned,
             before,
             limit,
             refresh,
@@ -372,6 +396,7 @@ pub(super) async fn run(
                 r.path("moments")?,
                 &[
                     ("author", author),
+                    ("pinned", pinned.then(|| "true".to_owned())),
                     ("before", before),
                     ("limit", limit.map(|n| n.to_string())),
                     ("refresh", refresh.then(|| "true".to_owned())),
@@ -401,6 +426,8 @@ pub(super) async fn run(
             output,
         } => save_media(r, &id, index, thumb, output).await,
         MomentsCommand::Download(args) => download::run_download(r, *args).await,
+        MomentsCommand::Status => status(r).await,
+        MomentsCommand::Read { up_to } => read_feed(r, up_to).await,
         MomentsCommand::Notices {
             command,
             unread,
@@ -415,6 +442,8 @@ pub(super) async fn run(
             let path = r.path(&format!("moments/{}/like", encode(&id)))?;
             r.request(reqwest::Method::DELETE, &path, None, None).await
         }
+        MomentsCommand::Pin { id } => set_pinned(r, &id, true).await,
+        MomentsCommand::Unpin { id } => set_pinned(r, &id, false).await,
         MomentsCommand::Comment {
             id,
             text,
@@ -430,6 +459,13 @@ pub(super) async fn run(
             r.request(reqwest::Method::DELETE, &path, None, None).await
         }
     }
+}
+
+async fn set_pinned(r: &Remote, id: &str, pinned: bool) -> Result<Value> {
+    let path = r.path(&format!("moments/{}", encode(id)))?;
+    let body = json!({"pinned": pinned});
+    r.request(reqwest::Method::PATCH, &path, Some(body), None)
+        .await
 }
 
 pub(crate) async fn save_media(
@@ -448,6 +484,30 @@ pub(crate) async fn save_media(
         "byteLength": streamed.byte_length,
         "mediaType": streamed.media_type,
     }))
+}
+
+pub(crate) async fn status(r: &Remote) -> Result<Value> {
+    let raw = r.get(&r.path("moments/status")?).await?;
+    let status: wechat_core::MomentsStatus =
+        serde_json::from_value(raw).context("invalid moments status response")?;
+    Ok(serde_json::to_value(status)?)
+}
+
+pub(crate) async fn read_feed(r: &Remote, up_to: Option<u32>) -> Result<Value> {
+    if up_to.is_some_and(|cutoff| cutoff == 0 || cutoff > wechat_core::MAX_MOMENT_FEED_READ_UP_TO) {
+        return Err(outcome::failure(
+            2,
+            "invalid_configuration_or_input",
+            "--up-to must be a Unix timestamp in seconds between 1 and 2147483646",
+        ));
+    }
+    let body = up_to.map(|value| json!({"upTo": value}));
+    let raw = r
+        .request(reqwest::Method::POST, &r.path("moments/read")?, body, None)
+        .await?;
+    let read: wechat_core::MomentFeedRead =
+        serde_json::from_value(raw).context("invalid moments feed read response")?;
+    Ok(serde_json::to_value(read)?)
 }
 
 pub(crate) async fn notices(
@@ -693,6 +753,10 @@ impl ReceiptState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "moments_pins_cli_tests.rs"]
+mod pins_tests;
 
 #[cfg(test)]
 mod tests {

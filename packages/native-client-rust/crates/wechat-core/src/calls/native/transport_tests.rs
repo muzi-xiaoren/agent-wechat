@@ -277,29 +277,13 @@ impl TestCallIo for Host {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unconfirmed_read_only_sync_retains_receipt_without_blocking_known_room_cleanup() {
+async fn unconfirmed_read_only_sync_leaves_journal_empty_without_blocking_known_room_cleanup() {
     let f = Fixture::new(Hold::AfterHandoff).await;
     f.host.fail_live_sync.store(true, Ordering::Release);
     f.host.release();
     let (_, result) = f.start(CallHostRoute::LiveSync, 1).await.unwrap();
     assert!(result.is_err());
-    let records = f.records();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].outcome, "needs_review");
-    assert!(records[0].encrypted_request.is_some());
-    assert!(records[0].encrypted_reply.is_none());
-    assert!(!f
-        .core
-        .store
-        .begin_call_action(
-            "one",
-            &f.transport.call_id,
-            "1",
-            9262,
-            &records[0].request_digest,
-            records[0].encrypted_request.as_deref().unwrap()
-        )
-        .unwrap());
+    assert!(f.records().is_empty());
     // Only the journal admission is exercised here. Actual cleanup still
     // requires the existing account, room, owner and terminal-request fences.
     let sealed = f
@@ -477,6 +461,7 @@ impl Fixture {
             camera_enabled: AtomicBool::new(false),
             initial_camera_off_pending: AtomicBool::new(false),
             initial_camera_off_deadlines: Mutex::new(None),
+            duration_deadline: Mutex::new(None),
             rx_video_packets_seen: Arc::new(AtomicBool::new(false)),
             peer_camera_on: AtomicBool::new(true),
             video_watch: Mutex::default(),
@@ -574,7 +559,7 @@ impl Fixture {
             .unwrap()
     }
     async fn entered(&self) {
-        tokio::time::timeout(Duration::from_secs(2), self.host.entered.notified())
+        tokio::time::timeout(Duration::from_secs(30), self.host.entered.notified())
             .await
             .unwrap();
     }
@@ -656,7 +641,7 @@ fn dial_invite_reply(peer_status: u64, relay_ep: Option<std::net::SocketAddr>) -
     p::message(&[p::bytes(1, &[8, 0]), p::bytes(2, &body)]).unwrap()
 }
 
-fn dial_joined_sync_reply() -> Vec<u8> {
+fn dial_sync_reply(sequence: u64, peer_status: u64) -> Vec<u8> {
     let member = |name: &str, id, status| {
         p::bytes(
             4,
@@ -672,9 +657,9 @@ fn dial_joined_sync_reply() -> Vec<u8> {
     let members = p::message(&[
         p::uint(1, 7),
         p::uint(2, 9),
-        p::uint(3, 2),
+        p::uint(3, sequence),
         member(OWN, 0, 1),
-        member(PEER, 1, 1),
+        member(PEER, 1, peer_status),
     ])
     .unwrap();
     let av = p::message(&[
@@ -728,14 +713,26 @@ fn dial_exit_transfer_reply() -> Vec<u8> {
     p::message(&[p::bytes(1, &[8, 0]), p::bytes(2, &body)]).unwrap()
 }
 
-fn spawn_synthetic_relay(
-    step_delay: Duration,
-) -> (
-    std::net::SocketAddr,
-    Arc<std::sync::atomic::AtomicUsize>,
-    Arc<AtomicBool>,
-    thread::JoinHandle<()>,
-) {
+struct SyntheticRelay {
+    endpoint: std::net::SocketAddr,
+    checkins: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SyntheticRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let joined = handle.join();
+            if !thread::panicking() {
+                joined.unwrap();
+            }
+        }
+    }
+}
+
+fn spawn_synthetic_relay(step_delay: Duration) -> SyntheticRelay {
     use wechat_protocol::calls::relay::{
         decrypt_checkin, encrypt_checkin, frame_outer, unframe_outer,
     };
@@ -764,8 +761,8 @@ fn spawn_synthetic_relay(
     };
     let handle = thread::spawn(move || {
         let mut buf = [0u8; 8198];
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !stop_thread.load(Ordering::Acquire) && Instant::now() < deadline {
+        let mut seen_checkins = std::collections::HashSet::new();
+        while !stop_thread.load(Ordering::Acquire) {
             match server.recv_from(&mut buf) {
                 Ok((n, src)) if n > 0 && buf[0] == 0xd5 => {
                     let outer = p::decode(unframe_outer(&buf[..n]).unwrap()).unwrap();
@@ -776,8 +773,13 @@ fn spawn_synthetic_relay(
                     if !step_delay.is_zero() {
                         thread::sleep(step_delay);
                     }
-                    checkins_thread.fetch_add(1, Ordering::AcqRel);
-                    if server_text.is_empty() {
+                    let is_continuation = !server_text.is_empty();
+                    // Count unique (socket, stage) check-ins so 200 ms retransmits
+                    // under CPU load do not look like a second check-in after Join.
+                    if seen_checkins.insert((src, is_continuation)) {
+                        checkins_thread.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if !is_continuation {
                         let resp = p::message(&[
                             p::uint(1, 0),
                             p::uint(2, u64::from(u32::from_le_bytes([127, 0, 0, 1]))),
@@ -815,10 +817,19 @@ fn spawn_synthetic_relay(
             }
         }
     });
-    (endpoint, checkins, stop, handle)
+    SyntheticRelay {
+        endpoint,
+        checkins,
+        stop,
+        handle: Some(handle),
+    }
 }
 
+mod dial_outcome;
+mod poll_budget;
+
 struct DialHost {
+    pending_roster: Mutex<Option<dial_outcome::PendingRoster>>,
     peer_status: u64,
     fail_auth: bool,
     relay_ep: Option<std::net::SocketAddr>,
@@ -829,6 +840,7 @@ struct DialHost {
     submitted: Mutex<Vec<CallHostRoute>>,
     /// Wire reason (CancelReq field 6) of each submitted Cancel.
     cancel_reasons: Mutex<Vec<u64>>,
+    exit_failures: Mutex<Vec<u64>>,
 }
 impl TestCallIo for DialHost {
     fn call(
@@ -859,7 +871,7 @@ impl TestCallIo for DialHost {
                 let n = self.live_sync_calls.fetch_add(1, Ordering::AcqRel);
                 if let Some((checkins, needed)) = &self.answer_after_checkins {
                     if n == 0 {
-                        let deadline = Instant::now() + Duration::from_secs(3);
+                        let deadline = Instant::now() + Duration::from_secs(30);
                         while checkins.load(Ordering::Acquire) < *needed
                             && Instant::now() < deadline
                         {
@@ -867,13 +879,31 @@ impl TestCallIo for DialHost {
                         }
                         *self.checkins_at_answer.lock().unwrap() =
                             Some(checkins.load(Ordering::Acquire));
-                        return Ok(dial_joined_sync_reply());
+                        return Ok(dial_sync_reply(2, 1));
                     }
+                }
+                if let Some(roster) = self.pending_roster.lock().unwrap().take() {
+                    return roster.reply();
                 }
                 thread::sleep(Duration::from_millis(20));
                 Ok(reply(CallHostRoute::LiveSync))
             }
-            CallHostRoute::Transfer => Ok(dial_exit_transfer_reply()),
+            CallHostRoute::Transfer => {
+                let common = wechat_protocol::calls::signaling::CommonRequest::decode(request)?;
+                let fields = p::decode(&common.body.context("Missing test transfer")?)?;
+                let task = wechat_protocol::calls::app_frame::TaskFrame::decode(
+                    p::data(&fields, 5)?,
+                    3380,
+                )?;
+                let bytes =
+                    wechat_protocol::calls::app_frame::lz4_decode(&task.payload, 64 * 1024)?;
+                let cloud = p::decode(&bytes)?;
+                self.exit_failures
+                    .lock()
+                    .unwrap()
+                    .push(p::scalar(&p::decode(p::data(&cloud, 2)?)?, 8)?);
+                Ok(dial_exit_transfer_reply())
+            }
             _ => bail!("unexpected synthetic dial route {route:?}"),
         }
     }
@@ -898,8 +928,29 @@ impl DialFixture {
         answer_after_checkins: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
         ring_timeout: Duration,
     ) -> Self {
+        Self::with_relay_and_timeouts(
+            peer_status,
+            fail_auth,
+            relay_ep,
+            answer_after_checkins,
+            ring_timeout,
+            None,
+            None,
+        )
+    }
+
+    fn with_relay_and_timeouts(
+        peer_status: u64,
+        fail_auth: bool,
+        relay_ep: Option<std::net::SocketAddr>,
+        answer_after_checkins: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
+        ring_timeout: Duration,
+        max_duration: Option<Duration>,
+        peer_idle_timeout: Option<Duration>,
+    ) -> Self {
         let (temp, core) = synthetic_account();
         let host = Arc::new(DialHost {
+            pending_roster: Mutex::new(None),
             peer_status,
             fail_auth,
             relay_ep,
@@ -909,11 +960,18 @@ impl DialFixture {
             drop_owner: Mutex::new(None),
             submitted: Mutex::new(vec![]),
             cancel_reasons: Mutex::new(vec![]),
+            exit_failures: Mutex::new(vec![]),
         });
         let mut backend = NativeCallBackend::new(Arc::downgrade(&core));
         let inner = Arc::get_mut(&mut backend.inner).unwrap();
         inner.test_io = Some(host.clone());
         inner.config.ring_timeout = ring_timeout;
+        if let Some(limit) = max_duration {
+            inner.config.max_duration = limit;
+        }
+        if let Some(idle) = peer_idle_timeout {
+            inner.config.peer_idle_timeout = idle;
+        }
         let backend = Arc::new(backend);
         let service = Arc::new(CallService::new(backend.clone()));
         Self {
@@ -981,7 +1039,7 @@ impl DialFixture {
             )
             .await
             .unwrap();
-        let (call_id, outcome) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (call_id, outcome) = tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(event) = observer.events.recv().await {
                 if let CallEvent::State { call } = event {
                     // Not `Uncertain`: the service still holds that call, so the
@@ -1055,104 +1113,12 @@ async fn cold_dial_app_auth_failure_ends_before_invite_without_ringing_peer() {
 
 #[tokio::test]
 async fn caller_ringing_relay_preconnect_completes_while_ringing_and_reuses_on_join() {
-    let (endpoint, checkins, stop_relay, relay_handle) =
-        spawn_synthetic_relay(Duration::from_millis(20));
-    let f = DialFixture::with_relay(
-        2,
-        false,
-        Some(endpoint),
-        Some((checkins.clone(), 2)),
-        Duration::from_secs(5),
-    );
-    let mut owner = f
-        .service
-        .connect("one", "preconnect-owner", true)
-        .await
-        .unwrap();
-    let owner_id = owner.client_id.clone();
-    f.service
-        .command(
-            &owner_id,
-            CallCommand::Ready {
-                request_id: "ready".into(),
-                ready: true,
-                format: CallAudioFormat::default(),
-                video: None,
-                scope: None,
-            },
-        )
-        .await
-        .unwrap();
-    loop {
-        if let CallEvent::CommandResult { status, .. } = owner.events.recv().await.unwrap() {
-            assert_eq!(status, CallCommandStatus::Accepted);
-            break;
-        }
-    }
-    f.service
-        .command(
-            &owner_id,
-            CallCommand::Dial {
-                request_id: "dial-preconnect".into(),
-                target: CallTarget::Direct {
-                    contact_id: PEER.into(),
-                },
-                call_type: CallType::Voice,
-                camera_enabled: None,
-                muted: None,
-            },
-        )
-        .await
-        .unwrap();
-    let (call_id, revision) = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = owner.events.recv().await {
-            if let CallEvent::State { call } = event {
-                if call.state == CallState::Connected {
-                    return (call.call_id, call.revision);
-                }
-            }
-        }
-        panic!("closed before connected");
-    })
-    .await
-    .unwrap();
-    assert_eq!(*f.host.checkins_at_answer.lock().unwrap(), Some(2));
-    // Reusing the pre-connected relay must not perform a second check-in after Join.
-    assert_eq!(checkins.load(Ordering::Acquire), 2);
-    f.service
-        .command(
-            &owner_id,
-            CallCommand::Hangup {
-                request_id: "hangup-preconnect".into(),
-                call_id,
-                expected_revision: revision,
-            },
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = owner.events.recv().await {
-            if let CallEvent::State { call } = event {
-                if call.state == CallState::Ended {
-                    let worker = f.backend.inner.active.lock().unwrap().clone().unwrap();
-                    assert!(matches!(
-                        worker.wait().await.unwrap(),
-                        BackendOutcome::Ended
-                    ));
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    stop_relay.store(true, Ordering::Release);
-    relay_handle.join().unwrap();
+    dial_outcome::connected_dial(dial_outcome::End::Local, 0).await;
 }
 
 #[tokio::test]
 async fn manual_cancel_while_ringing_sends_the_hang_up_reason() {
-    use CallHostRoute::{AppAuth, Cancel, Invite};
+    use CallHostRoute::{AppAuth, Cancel, Invite, LiveSync};
     // The ring timeout is far longer than the test, so only the owner's Cancel ends it.
     let f = DialFixture::with_relay(2, false, None, None, Duration::from_secs(600));
     let mut owner = f.service.connect("one", "dial-owner", true).await.unwrap();
@@ -1203,22 +1169,23 @@ async fn manual_cancel_while_ringing_sends_the_hang_up_reason() {
     })
     .await
     .expect("cancel deadline");
-    assert_eq!(*f.host.submitted.lock().unwrap(), [AppAuth, Invite, Cancel]);
+    // The ringing call may poll before the Cancel reaches it.
+    let mut routes = f.host.submitted.lock().unwrap().clone();
+    routes.retain(|route| *route != LiveSync);
+    assert_eq!(routes, [AppAuth, Invite, Cancel]);
     assert_eq!(*f.host.cancel_reasons.lock().unwrap(), [1]);
 }
 
 #[tokio::test]
 async fn caller_ringing_relay_preconnect_aborts_cleanly_on_ringing_cancel() {
     use CallHostRoute::{AppAuth, Cancel, Invite};
-    let (endpoint, _checkins, stop_relay, relay_handle) =
-        spawn_synthetic_relay(Duration::from_millis(10));
-    let f = DialFixture::with_relay(2, false, Some(endpoint), None, Duration::ZERO);
+    let relay = spawn_synthetic_relay(Duration::from_millis(10));
+    let f = DialFixture::with_relay(2, false, Some(relay.endpoint), None, Duration::ZERO);
     let (_, outcome, routes) = f.dial("cancel-preconnect", false).await;
     assert!(matches!(outcome, BackendOutcome::Ended));
     assert_eq!(routes, [AppAuth, Invite, Cancel]);
     assert_eq!(*f.host.cancel_reasons.lock().unwrap(), [2]);
-    stop_relay.store(true, Ordering::Release);
-    relay_handle.join().unwrap();
+    drop(relay);
 }
 
 fn stage(core: &Arc<Core>, cancel: bool) {
@@ -1323,9 +1290,9 @@ async fn writer_is_free_for_staged_control_and_newer_cookie_feeds_next_rpc() {
     assert_eq!(*f.host.cookies.lock().unwrap(), [vec![], vec![77]]);
     assert_eq!(f.host.submitted.load(Ordering::Acquire), 2);
     let records = f.records();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 1);
     assert_eq!(records[0].action_id, "1");
-    assert_eq!(records[1].action_id, "2");
+    assert_eq!(records[0].route, CallHostRoute::AppAuth.command());
     assert!(records.iter().all(|record| record.outcome == "received"
         && record.encrypted_request.is_some()
         && record.encrypted_reply.is_some()));

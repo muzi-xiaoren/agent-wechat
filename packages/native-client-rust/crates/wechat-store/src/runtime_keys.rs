@@ -190,6 +190,7 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     singleton("account-state", "Sealed account credentials."),
     singleton("account-sync-store-create", "Sealed parameters for creating the sync store; removed once it exists."),
     singleton("auto-connect", "Whether the account connects when the daemon starts."),
+    singleton("compressed-field-repair:done", "The one-time repair of compressed message fields saved without their content size has finished."),
     singleton("contact-labels-receipt", "Sealed reply of the last contact label list fetch."),
     singleton("contact-profile-backfill:done", "The one-time lookup of friends saved before whole contact records has finished."),
     singleton("contact-profile-backfill:queue", "Sealed queue of friends the one-time lookup still has to look up; removed when it finishes."),
@@ -221,6 +222,7 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     singleton("openim-received-cursor", "WeCom reliable-sync cursor (sync_12) received from the server."),
     singleton("openim-resource-receipt", "Sealed reply of the last WeCom company-label fetch (CGI 453)."),
     singleton("openim-sync-receipt", "Sealed reply of the last WeCom sync request (CGI 810 or 15031) that WeChat rejected."),
+    singleton("own-cover-cache", "Sealed cached bytes of the account's current Moments cover photo keyed by source URL."),
     singleton("own-profile-ext", "Latest getprofile fields not stored in official contact.db (pat suffix, Moments cover reference, cover offset, sync timestamp)."),
     singleton("profile-bootstrap", "Profile creation in progress."),
     singleton("profile-identity-binding", "Which profile identity this account owns."),
@@ -249,6 +251,7 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     kind("contact-pin:projected:", Tail::Text, RECEIPT, R1, Growth::PerTraffic, "Phase marker while a contact command applies."),
     kind("partial-thread-entry-read:projected:", Tail::Text, RECEIPT, R1, Growth::PerTraffic, "Phase marker while a read control applies."),
     kind("partial-thread-exit-read:projected:", Tail::Text, RECEIPT, R1, Growth::PerTraffic, "Phase marker while a read control applies."),
+    kind("thread-unread-attempt:projected:", Tail::Text, RECEIPT, R1, Growth::PerTraffic, "Chat and read version when another device's unread mark was first applied, so a repeat never undoes a later read; a phase marker while the control applies."),
     kind("friend-message-stage:projected:", Tail::Text, RECEIPT, R1, Growth::PerTraffic, "Phase marker while a friend-request message applies."),
     kind("friend-attention-stage:", Tail::Text, RECEIPT + 72, R1, Growth::PerTraffic, "Phase marker while a friend-request attention flag applies."),
     kind("contact-notifications:", Tail::Text, RECEIPT_USER, R1, Growth::PerTraffic, "Phase marker while a contact record's notification setting applies."),
@@ -305,7 +308,7 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     kind("sticker-send:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted sticker send; removed with its job after 90 days."),
     kind("forward-projection:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted message forward; removed with its forward after 90 days."),
     kind("moment-deleted:", Tail::Text, 15 + 20, R30, Growth::PerTraffic, "WeChat accepted this account's deletion of its own post with this ID; the value keeps when, and the post's creation time. A read of the ID returns the post marked deleted without asking WeChat, which refuses a lookup of a deleted post: the stored post, or its ID, author and creation time once the profile drops it. Lists leave the post out. Removed after 30 days, like other receipts."),
-    kind("thread-read-notification:", Tail::Sha256, 25 + 64, RuntimeRetention::Retire(READ_NOTIFICATION, RECEIPT_DAYS), Growth::PerTraffic, "A read notification was submitted; its key is retired so it is never sent twice."),
+    kind("thread-read-notification:", Tail::Sha256, 25 + 64, RuntimeRetention::Retire(READ_NOTIFICATION, RECEIPT_DAYS), Growth::PerTraffic, "A read notification was submitted; its key is retired so it is never sent twice. Marking the chat unread, or reading it while marked, forgets both."),
     kind("retention-day:", Tail::Text, 32, KEEP, Growth::OtherCleanup, "Row-ID marker for one day; retention removes markers after 400 days."),
     // Sign-in.
     kind("login-key:", Tail::Sha256, 10 + 64, R7, Growth::PerTraffic, "Idempotency key of a login request."),
@@ -347,6 +350,8 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     event("event:message:", MESSAGE),
     event("event:message-expanded:", MESSAGE),
     // Keyed by a digest of the notice's content, not its profile row ID.
+    kind("event:moment-feed:", Tail::Text, 18 + 24, R30, Growth::PerTraffic, "Once-only receipt of a Moments feed update wakeup keyed by the latest post ID, so re-delivered top items do not re-emit."),
+    kind("event:moment-published:", Tail::Text, 23 + 24, R30, Growth::PerTraffic, "Once-only receipt of a self-authored Moments publish event keyed by post ID, so local publish and later sync re-deliveries emit at most once."),
     kind("event:moment-notice:", Tail::Sha256, 20 + 64, KEEP, Growth::Archive, "Once-only receipt of a Moments notice event, kept for the notice's life, one per notice like its profile row, so a notice the Moments sync names again is never announced twice."),
     kind("event:moment-notice-removed:", Tail::Sha256, 28 + 64, KEEP, Growth::Archive, "Once-only receipt of a removed Moments notice event, kept like the notice's own receipt."),
     event("event:openim-contact:", 21 + RECEIPT),
@@ -357,8 +362,10 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     event("event:push:", 64),
     event("event:read-thread:", 18 + 64),
     retired_event("event:received:", 15 + RECEIPT),
+    event("event:remote-moment-feed-read:", 30 + RECEIPT),
     event("event:remote-moment-notices-read:", 33 + RECEIPT),
     event("event:remote-thread-read:", 25 + RECEIPT),
+    event("event:remote-thread-unread:", 27 + RECEIPT),
     event("event:thread-fold:", 18 + ID),
     event("event:thread-openim:", 20 + RECEIPT),
     event("event:thread-pin:", 17 + ID),
@@ -783,5 +790,48 @@ mod tests {
         // At 24 hours: pending is removed.
         store.retention_step("one", t0 + day, 0).unwrap();
         assert!(store.runtime("one", &pending).unwrap().is_none());
+    }
+
+    #[test]
+    fn moment_published_receipt_is_registered_and_removed_after_thirty_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+        let key = "event:moment-published:18446744073709551615";
+        assert!(matches!(
+            runtime_kind(key),
+            RuntimeLookup::Kind(k)
+                if k.prefix == "event:moment-published:"
+                    && k.retention == R30
+                    && k.growth == Growth::PerTraffic
+        ));
+        store.put_runtime("one", key, b"1").unwrap();
+        let audit = store.control("one", |db| audit_runtime(db)).unwrap();
+        assert_eq!(
+            (
+                audit.unknown_rows,
+                audit.malformed_rows,
+                audit.oversized_rows
+            ),
+            (0, 0, 0)
+        );
+        let settle = |now: i64| {
+            let mut after = 0;
+            for _ in 0..1000 {
+                let step = store.retention_step("one", now, after).unwrap();
+                after = step.runtime_after;
+                if !step.more {
+                    return;
+                }
+            }
+            panic!("retention did not settle");
+        };
+        let day = 86_400;
+        let now = crate::unix_seconds();
+        settle(now);
+        settle(now + 29 * day);
+        assert!(store.runtime("one", key).unwrap().is_some());
+        settle(now + 32 * day);
+        assert!(store.runtime("one", key).unwrap().is_none());
     }
 }

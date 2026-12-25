@@ -10,7 +10,7 @@ use wechat_protocol::AccountState;
 use wechat_store::EventKind;
 use wechat_store::Store;
 
-const BIG: u64 = 1 << 63;
+pub(super) const BIG: u64 = 1 << 63;
 pub(crate) const OWN: &str = "synthetic_self";
 
 /// A test upstream answering Moments requests, recording what it was asked.
@@ -20,6 +20,21 @@ pub(crate) struct MomentsLab {
     pub(crate) posts: Mutex<BTreeMap<u64, SnsObject>>,
     pub(crate) comment: Mutex<Option<Result<Option<SnsObject>, i32>>>,
     pub(crate) object_op: Mutex<Option<i32>>,
+    /// Run once before the next change, or read of pinned posts, is answered.
+    pub(crate) before_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once before the next single-post read is answered.
+    pub(crate) before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The code a pin is refused with, or `None` to accept it.
+    pub(crate) pin: Mutex<Option<i32>>,
+    /// The next replies to pinned-posts requests.
+    pub(crate) pinned: Mutex<VecDeque<wechat_protocol::moments::PinnedPage>>,
+    /// The next replies to album requests.
+    pub(crate) albums: Mutex<
+        VecDeque<(
+            wechat_protocol::moments::UserPage,
+            wechat_protocol::moments::PinnedPage,
+        )>,
+    >,
     pub(crate) asked: Mutex<Vec<MomentsRequest>>,
     /// While set, a sync request waits until it is cleared.
     pub(crate) hold: std::sync::atomic::AtomicBool,
@@ -41,6 +56,45 @@ impl MomentsLab {
     }
 }
 
+/// Sign out, as far as a request under way can tell.
+pub(crate) fn sign_out(core: &Core) {
+    core.store
+        .put_runtime("one", "logout-epoch", b"later-generation")
+        .unwrap();
+}
+
+/// Sign out as soon as the request that is answered next gives the account
+/// back, and return what `view` reads at that moment. The sleep only orders
+/// the two waits for the account: too short a one signs out before the reply
+/// is taken, which must store nothing either.
+pub(crate) fn sign_out_after_request<T: Send + 'static>(
+    core: &Arc<Core>,
+    lab: &MomentsLab,
+    view: impl Fn(&Core) -> T + Send + Sync + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    let (seen, at_sign_out) = tokio::sync::oneshot::channel();
+    let core = core.clone();
+    *lab.before_answer.lock().unwrap() = Some(Box::new(move || {
+        let runtime = tokio::runtime::Handle::current();
+        let held = runtime.block_on(core.lock_account("one")).unwrap();
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let next = async {
+                let _held = core.lock_account("one").await.unwrap();
+                let now = view(&core);
+                sign_out(&core);
+                now
+            };
+            let free = async {
+                tokio::task::yield_now().await;
+                drop(held);
+            };
+            let _ = seen.send(tokio::join!(next, free).0);
+        });
+    }));
+    at_sign_out
+}
+
 fn rejected(code: i32) -> anyhow::Error {
     wechat_protocol::ServiceRejected::new(wechat_protocol::Service::Moments, code).into()
 }
@@ -51,6 +105,24 @@ impl crate::upstream::Upstream for MomentsLab {
     }
     fn moments(&self, _: &mut AccountState, request: &MomentsRequest) -> Result<MomentsReply> {
         self.asked.lock().unwrap().push(request.clone());
+        if matches!(
+            request,
+            MomentsRequest::Comment(_)
+                | MomentsRequest::ObjectOp(..)
+                | MomentsRequest::Pin(..)
+                | MomentsRequest::PinnedPosts(..)
+        ) {
+            let run = self.before_answer.lock().unwrap().take();
+            if let Some(run) = run {
+                run();
+            }
+        }
+        if matches!(request, MomentsRequest::ObjectDetail(_)) {
+            let run = self.before_read.lock().unwrap().take();
+            if let Some(run) = run {
+                run();
+            }
+        }
         match request {
             MomentsRequest::Sync(_) => {
                 while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
@@ -78,6 +150,18 @@ impl crate::upstream::Upstream for MomentsLab {
             MomentsRequest::ObjectOp(..) => match *self.object_op.lock().unwrap() {
                 None => Ok(MomentsReply::ObjectOp),
                 Some(code) => Err(rejected(code)),
+            },
+            MomentsRequest::Pin(..) => match *self.pin.lock().unwrap() {
+                None => Ok(MomentsReply::Pinned),
+                Some(code) => Err(rejected(code)),
+            },
+            MomentsRequest::PinnedPosts(..) => match self.pinned.lock().unwrap().pop_front() {
+                Some(page) => Ok(MomentsReply::PinnedPosts(page)),
+                None => Err(rejected(-1)),
+            },
+            MomentsRequest::UserPage(_) => match self.albums.lock().unwrap().pop_front() {
+                Some((page, pinned)) => Ok(MomentsReply::UserPage(page, pinned)),
+                None => Err(rejected(-1)),
             },
             _ => Err(rejected(-1)),
         }
@@ -155,7 +239,14 @@ fn object_bytes(object: &SnsObject) -> Vec<u8> {
 }
 
 /// An `SnsActionGroup` notice of `kind` on post `id`.
-fn group(id: u64, kind: u32, client: &str, comment_id: i32, flag: u32, created: u32) -> Vec<u8> {
+pub(super) fn group(
+    id: u64,
+    kind: u32,
+    client: &str,
+    comment_id: i32,
+    flag: u32,
+    created: u32,
+) -> Vec<u8> {
     let action = p::message(&[
         p::bytes(1, b"wxid_friend"),
         p::bytes(2, OWN.as_bytes()),
@@ -176,11 +267,11 @@ fn group(id: u64, kind: u32, client: &str, comment_id: i32, flag: u32, created: 
     .unwrap()
 }
 
-fn item(id: i32, payload: Vec<u8>) -> SyncItem {
+pub(super) fn item(id: i32, payload: Vec<u8>) -> SyncItem {
     SyncItem { id, payload }
 }
 
-fn notices(core: &Core) -> Vec<wechat_profile::MomentNoticeRecord> {
+pub(super) fn notices(core: &Core) -> Vec<wechat_profile::MomentNoticeRecord> {
     core.profile_reader_owned("one")
         .unwrap()
         .moment_notices(None, 100, false)
@@ -331,6 +422,42 @@ async fn a_reply_staged_before_a_crash_is_applied_after_it_and_holds_the_checkpo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_staged_reply_is_not_written_to_the_profile_after_a_sign_out() {
+    let (_temporary, core) = fixture(Arc::new(MomentsLab::default()));
+    let friend = post(BIG + 1, "friend");
+    let own = post(BIG + 2, OWN);
+    // One reply for each kind of step: the red-dot row, a deleted post, and a
+    // published post, which is only announced.
+    let steps = [
+        item(SYNC_CMD_OBJECT, object_bytes(&friend)),
+        item(
+            SYNC_CMD_ACTION_GROUP,
+            group(BIG + 3, 11, "delete", 0, 0, 1_790_000_000),
+        ),
+        item(SYNC_CMD_OBJECT, object_bytes(&own)),
+    ];
+    for command in steps {
+        let reply = SyncReply {
+            commands: vec![command],
+            ..Default::default()
+        };
+        core.stage_moments_reply("one", &reply).unwrap();
+        core.logout_local("one").unwrap();
+        let error = core.apply_staged_moments("one").await.unwrap_err();
+        assert!(codes::AUTH_REQUIRED.is(&error), "{error:#}");
+        assert_eq!(core.store.pending_moments_sync("one").unwrap().len(), 1);
+        // It is applied after the next sign-in.
+        core.store.clear_runtime("one", "logged-out").unwrap();
+        core.apply_staged_moments("one").await.unwrap();
+        assert!(core.store.pending_moments_sync("one").unwrap().is_empty());
+    }
+    core.logout_local("one").unwrap();
+    let notice = MomentSyncWrite::DeletePost { tid: BIG + 1 };
+    let error = core.write_moments("one", vec![notice]).await.unwrap_err();
+    assert!(codes::AUTH_REQUIRED.is(&error), "{error:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_is_applied_as_the_official_client_applies_it() {
     let lab = Arc::new(MomentsLab::default());
     let (_temporary, core) = fixture(lab.clone());
@@ -423,19 +550,28 @@ fn the_red_dot_row_takes_the_newest_post_another_account_wrote() {
     tie.create_time = 500;
     let Some((
         position,
+        post_id,
         MomentSyncWrite::TopItem {
             tid,
             username,
             create_time,
         },
+        author_name,
     )) = newest_friend_post(&[own_post.clone(), old, new, tie], OWN)
     else {
         panic!("a top item expected");
     };
     // The first of equal times wins, as the official strict comparison does.
     assert_eq!(
-        (position, tid, username.as_str(), create_time),
-        (2, BIG + 12, "wxid_other", 500)
+        (
+            position,
+            post_id,
+            tid,
+            username.as_str(),
+            create_time,
+            author_name.as_deref()
+        ),
+        (2, BIG + 12, BIG + 12, "wxid_other", 500, Some("Author"))
     );
     assert!(newest_friend_post(&[own_post], OWN).is_none());
 }
@@ -861,60 +997,9 @@ async fn a_refused_sync_leaves_the_key_and_the_next_trigger_syncs_again() {
     assert_eq!(stored_key(&core), [(1, 100), (201, 5)]);
 }
 
-/// Commit a NewSync page with this key value, continue flag and whether more
-/// pages follow, as the sync loops do on a blocking thread.
-async fn commit_page(core: &Arc<Core>, value: u32, flags: u32, continuation: bool) {
-    let core = core.clone();
-    tokio::task::spawn_blocking(move || {
-        let batch = wechat_protocol::wire::SyncBatch {
-            code: 0,
-            flags,
-            cursor: key(&[(1, value)]),
-            commands: vec![],
-            continuation,
-        };
-        core.commit_sync_batch("one", batch).unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_moments_sync_asked_for_during_a_catch_up_runs_after_its_last_page() {
-    let lab = Arc::new(MomentsLab::default());
-    let (_temporary, core) = fixture(lab.clone());
-    core.restore_cursor("one", &key(&[(1, 1)])).unwrap();
-    let state = |core: &Core| {
-        let memory = core.moments.lock().unwrap();
-        let run = memory.sync_runs.get("one").unwrap();
-        (run.running, run.deferred, run.newsync_continuing)
-    };
-    // A page that asks for a Moments sync while more pages follow starts
-    // nothing.
-    commit_page(&core, 2, 1 | SYNC_SELECTOR, true).await;
-    assert_eq!(state(&core), (false, true, true));
-    // A Moments sync started by another trigger between the pages sends
-    // nothing and waits too.
-    sync_once(&core, true).await.unwrap();
-    assert_eq!(lab.syncs_asked(), 0);
-    // The last page starts it.
-    commit_page(&core, 3, 0, false).await;
-    for _ in 0..400 {
-        if lab.syncs_asked() == 1 && !state(&core).0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    assert_eq!(lab.syncs_asked(), 1);
-    assert_eq!(state(&core), (false, false, false));
-    // It sent the key the last page left.
-    let asked = lab.asked();
-    assert!(matches!(&asked[0], MomentsRequest::Sync(sent) if sent == &key(&[(1, 3)])));
-}
-
 /// Apply what is staged, then, with `request`, run one sync and apply its
 /// reply, as one run of the Moments sync does.
-async fn sync_once(core: &Arc<Core>, request: bool) -> Result<()> {
+pub(super) async fn sync_once(core: &Arc<Core>, request: bool) -> Result<()> {
     core.apply_staged_moments("one").await?;
     if request {
         core.moments_sync_and_apply("one").await?;
@@ -922,159 +1007,311 @@ async fn sync_once(core: &Arc<Core>, request: bool) -> Result<()> {
     Ok(())
 }
 
-/// A push connection whose message sync always fails.
-struct FailingPush;
-impl crate::upstream::PushConnection for FailingPush {
-    fn sync(
-        &mut self,
-        _: &mut AccountState,
-        _: &[u8],
-        _: u32,
-    ) -> Result<wechat_protocol::wire::SyncBatch> {
-        anyhow::bail!("connection reset")
-    }
-    fn heartbeat(
-        &mut self,
-        _: &mut AccountState,
-        _: &[u8],
-    ) -> Result<wechat_protocol::wire::Heartbeat> {
-        anyhow::bail!("unexpected heartbeat")
-    }
-    fn poll(
-        &mut self,
-        _: std::time::Duration,
-    ) -> Result<Option<wechat_protocol::push::Notification>> {
-        anyhow::bail!("unexpected poll")
-    }
-}
-
-/// Wait until `count` Moments syncs were sent and no run is going.
-async fn wait_for_syncs(lab: &MomentsLab, core: &Core, count: usize) {
-    for _ in 0..400 {
-        let idle = core
-            .moments
-            .lock()
-            .unwrap()
-            .sync_runs
-            .get("one")
-            .is_none_or(|run| !run.running);
-        if idle && lab.syncs_asked() == count {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    panic!("{} Moments syncs, expected {count}", lab.syncs_asked());
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_moments_bit_is_kept_when_the_message_drain_fails() {
+async fn friend_top_item_announces_moment_feed_updated_once_and_respects_read_state() {
     let lab = Arc::new(MomentsLab::default());
-    let (_temporary, core) = fixture(lab.clone());
-    core.restore_cursor("one", &key(&[(1, 1)])).unwrap();
-    let fence = core.session_fence("one").unwrap();
-    let both = 1 | SYNC_SELECTOR;
-    let beat = wechat_protocol::wire::Heartbeat {
-        next_interval: 30,
-        selector: both,
-    };
-    let drained = core
-        .on_push_heartbeat("one", Box::new(FailingPush), &fence, &beat)
-        .await;
-    assert!(drained.is_err());
-    wait_for_syncs(&lab, &core, 1).await;
-    let notice = wechat_protocol::push::Notification {
-        command: wechat_protocol::push::SYNC_NOTIFY_COMMAND,
-        selector: both,
-    };
-    let drained = core
-        .on_push_notice("one", Box::new(FailingPush), &fence, notice)
-        .await;
-    assert!(drained.is_err());
-    wait_for_syncs(&lab, &core, 2).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_whose_staged_replies_fail_waits_for_the_next_trigger() {
-    let lab = Arc::new(MomentsLab::default());
-    let (_temporary, core) = fixture(lab.clone());
-    core.restore_cursor("one", &key(&[(1, 1)])).unwrap();
-    lab.posts
-        .lock()
-        .unwrap()
-        .insert(BIG + 1, post(BIG + 1, OWN));
+    let (_temporary, core) = fixture(lab);
+    let mut friend_post = post(BIG + 10, "wxid_friend");
+    friend_post.nickname = "Alice".into();
+    friend_post.create_time = 1_790_000_500;
+    let payload = p::message(&[
+        p::uint(1, friend_post.id),
+        p::bytes(2, friend_post.username.as_bytes()),
+        p::bytes(3, friend_post.nickname.as_bytes()),
+        p::uint(4, u64::from(friend_post.create_time)),
+        p::bytes(5, &p::buffer(&friend_post.object_desc)),
+    ])
+    .unwrap();
+    let own_post = post(BIG + 11, OWN);
     let reply = SyncReply {
-        commands: vec![item(
-            SYNC_CMD_ACTION_GROUP,
-            group(BIG + 1, 2, "c", 12, 0, 1),
-        )],
-        key: key(&[(201, 5)]),
+        commands: vec![
+            item(SYNC_CMD_OBJECT, payload.clone()),
+            item(SYNC_CMD_OBJECT, object_bytes(&own_post)),
+        ],
         ..Default::default()
     };
-    core.stage_moments_reply("one", &reply).unwrap();
-    // Applying the staged reply fails in transport: nothing is sent, and the
-    // request is kept rather than tried again at once.
-    let reads = std::sync::atomic::Ordering::SeqCst;
-    lab.reads_fail.store(true, reads);
-    core.request_moments_sync("one", true);
-    wait_for_syncs(&lab, &core, 0).await;
-    assert!(core.moments.lock().unwrap().sync_runs["one"].request);
-    // A later trigger that only asks to apply also sends the kept request.
-    lab.reads_fail.store(false, reads);
-    core.request_moments_sync("one", false);
-    wait_for_syncs(&lab, &core, 1).await;
-    assert_eq!(notices(&core).len(), 1);
+
+    // First delivery announces moment_feed.updated once and marks status unread.
+    core.apply_moments_reply("one", "b1", reply.clone())
+        .await
+        .unwrap();
+    let updated: Vec<crate::MomentFeedUpdatedEvent> =
+        events_of(&core, EventKind::MomentFeedUpdated)
+            .into_iter()
+            .map(|data| serde_json::from_value(data).unwrap())
+            .collect();
+    assert_eq!(
+        updated,
+        vec![crate::MomentFeedUpdatedEvent {
+            latest_moment_id: (BIG + 10).to_string(),
+            author: "wxid_friend".into(),
+            author_name: Some("Alice".into()),
+            created_at: 1_790_000_500,
+        }]
+    );
+    let status = core.moments_status("one").await.unwrap();
+    assert_eq!(
+        status.feed,
+        Some(crate::MomentFeedIndicator {
+            has_unread: true,
+            latest_moment_id: (BIG + 10).to_string(),
+            author: "wxid_friend".into(),
+            created_at: 1_790_000_500,
+            last_read_at: None,
+        })
+    );
+
+    // Server re-delivering the exact same CmdId 45 (e.g. during a later CmdId 46 sync)
+    // does NOT emit a duplicate moment_feed.updated event.
+    core.apply_moments_reply("one", "b2", reply).await.unwrap();
+    assert_eq!(events_of(&core, EventKind::MomentFeedUpdated).len(), 1);
+
+    // Mark feed read locally: clears indicator and emits moment_feed.read once.
+    let read = core.mark_moments_read("one", None).await.unwrap();
+    assert_eq!(
+        read,
+        crate::MomentFeedRead {
+            cleared: true,
+            up_to: Some(1_790_000_500),
+            remote_sync: crate::MomentFeedReadSyncState::NotSupported,
+        }
+    );
+    let repeat = core.mark_moments_read("one", None).await.unwrap();
+    assert!(!repeat.cleared);
+    let read_events: Vec<crate::MomentFeedReadEvent> = events_of(&core, EventKind::MomentFeedRead)
+        .into_iter()
+        .map(|data| serde_json::from_value(data).unwrap())
+        .collect();
+    assert_eq!(
+        read_events,
+        vec![crate::MomentFeedReadEvent {
+            origin: crate::MomentFeedReadOrigin::Local,
+            up_to: Some(1_790_000_500),
+            cleared: true,
+        }]
+    );
+
+    // An older/equal post arriving after mark-read stays read and emits nothing.
+    let mut old_post = post(BIG + 12, "wxid_friend2");
+    old_post.create_time = 1_790_000_450;
+    core.apply_moments_reply(
+        "one",
+        "b3",
+        SyncReply {
+            commands: vec![item(SYNC_CMD_OBJECT, object_bytes(&old_post))],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(events_of(&core, EventKind::MomentFeedUpdated).len(), 1);
+
+    // A newer post after mark-read emits a fresh moment_feed.updated event.
+    let mut newer_post = post(BIG + 13, "wxid_friend2");
+    newer_post.create_time = 1_790_000_600;
+    core.apply_moments_reply(
+        "one",
+        "b4",
+        SyncReply {
+            commands: vec![item(SYNC_CMD_OBJECT, object_bytes(&newer_post))],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(events_of(&core, EventKind::MomentFeedUpdated).len(), 2);
 }
 
-/// A text message from a contact, which projection writes to the profile.
-fn text(id: u32) -> wechat_protocol::wire::SyncCommand {
-    wechat_protocol::wire::SyncCommand {
-        id: 5,
-        payload: p::message(&[
-            p::uint(1, 1),
-            p::bytes(2, &p::bytes(1, b"peer")),
-            p::bytes(3, &p::bytes(1, OWN.as_bytes())),
-            p::uint(4, 1),
-            p::bytes(5, &p::bytes(1, b"Text")),
-            p::uint(6, 0),
-            p::uint(7, 0),
-            p::bytes(8, &p::buffer(b"")),
-            p::uint(9, u64::from(id)),
-            p::bytes(10, b"<msgsource/>"),
-            p::uint(12, u64::from(id)),
-            p::uint(13, 9),
-        ])
-        .unwrap(),
+fn object_bytes_full(object: &SnsObject) -> Vec<u8> {
+    let mut fields = vec![
+        p::uint(1, object.id),
+        p::bytes(2, object.username.as_bytes()),
+        p::uint(4, u64::from(object.create_time)),
+        p::bytes(5, &p::buffer(&object.object_desc)),
+    ];
+    if !object.nickname.is_empty() {
+        fields.push(p::bytes(3, object.nickname.as_bytes()));
     }
+    if object.no_change != 0 {
+        fields.push(p::uint(17, u64::from(object.no_change)));
+    }
+    if object.delete_flag != 0 {
+        fields.push(p::uint(25, u64::from(object.delete_flag)));
+    }
+    p::message(&fields).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_last_page_asking_for_moments_keeps_it_when_applying_the_page_fails() {
+async fn remote_self_posts_emit_moment_published_sorted_deduped_and_filtered() {
     let lab = Arc::new(MomentsLab::default());
-    let (_temporary, core) = fixture(lab.clone());
-    core.restore_cursor("one", &key(&[(1, 1)])).unwrap();
-    // A last page whose continue flag asks for a Moments sync, applied in two
-    // chunks; applying it stops between them.
-    let failed = {
-        let core = core.clone();
-        tokio::task::spawn_blocking(move || {
-            let batch = wechat_protocol::wire::SyncBatch {
-                code: 0,
-                flags: 1 | SYNC_SELECTOR,
-                cursor: key(&[(1, 2)]),
-                commands: (1..=12).map(text).collect(),
-                continuation: false,
-            };
-            let mut stop = || -> anyhow::Result<()> { anyhow::bail!("writer stopped") };
-            let stop: &mut dyn FnMut() -> anyhow::Result<()> = &mut stop;
-            core.commit_sync_batch_with_yield("one", batch, Some(stop))
-                .is_err()
-        })
-        .await
-        .unwrap()
+    let (_temporary, core) = fixture(lab);
+
+    let mut late = post(BIG + 30, OWN);
+    late.nickname = "Owner".into();
+    late.create_time = 1_790_000_800;
+    let mut tie_first = post(BIG + 31, OWN);
+    tie_first.nickname = String::new();
+    tie_first.create_time = 1_790_000_500;
+    // Empty/unparseable object_desc falls back to protobuf username.
+    tie_first.object_desc = Vec::new();
+    let mut tie_second = post(BIG + 32, OWN);
+    tie_second.nickname = "Owner".into();
+    tie_second.create_time = 1_790_000_500;
+
+    // Cover-photo update (contentStyle 7) must be skipped.
+    let mut cover = post(BIG + 33, OWN);
+    cover.create_time = 1_790_000_900;
+    cover.object_desc = format!(
+        "<TimelineObject><username>{OWN}</username><ContentObject>\
+         <contentStyle>7</contentStyle></ContentObject></TimelineObject>"
+    )
+    .into_bytes();
+
+    // Post with local deletion receipt must be skipped.
+    let mut deleted_receipt = post(BIG + 34, OWN);
+    deleted_receipt.create_time = 1_790_000_700;
+    core.store
+        .put_runtime(
+            "one",
+            &format!("moment-deleted:{}", BIG + 34),
+            br#"{"deletedAt":1790000750,"createTime":1790000700}"#,
+        )
+        .unwrap();
+
+    // Posts with delete_flag != 0, no_change != 0, or same-reply DeletePost must be skipped.
+    let mut flagged_deleted = post(BIG + 35, OWN);
+    flagged_deleted.delete_flag = 1;
+    let mut unchanged = post(BIG + 37, OWN);
+    unchanged.no_change = 1;
+    let mut deleted_same_reply = post(BIG + 38, OWN);
+    deleted_same_reply.create_time = 1_790_000_750;
+
+    // Friend post updates SnsTopItem_1 and emits moment_feed.updated, not moment.published.
+    let mut friend = post(BIG + 36, "wxid_friend");
+    friend.nickname = "Alice".into();
+    friend.create_time = 1_790_000_600;
+
+    let reply = SyncReply {
+        commands: vec![
+            item(SYNC_CMD_OBJECT, object_bytes_full(&late)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&tie_first)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&tie_second)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&cover)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&deleted_receipt)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&flagged_deleted)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&unchanged)),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&deleted_same_reply)),
+            item(
+                SYNC_CMD_ACTION_GROUP,
+                group(BIG + 38, 11, "del-same-reply", 0, 0, 1_790_000_750),
+            ),
+            item(SYNC_CMD_OBJECT, object_bytes_full(&friend)),
+        ],
+        ..Default::default()
     };
-    assert!(failed);
-    assert_eq!(lab.syncs_asked(), 0);
-    // The next last page starts it.
-    commit_page(&core, 3, 0, false).await;
-    wait_for_syncs(&lab, &core, 1).await;
+
+    core.apply_moments_reply("one", "self-b1", reply.clone())
+        .await
+        .unwrap();
+
+    let raw_events = events_of(&core, EventKind::MomentPublished);
+    assert_eq!(raw_events.len(), 3);
+    // Remote events omit `operationId` completely on the wire.
+    for data in &raw_events {
+        assert!(
+            !data.as_object().unwrap().contains_key("operationId"),
+            "remote moment.published must omit operationId: {data}"
+        );
+    }
+    let published: Vec<crate::MomentPublishedEvent> = raw_events
+        .into_iter()
+        .map(|data| serde_json::from_value(data).unwrap())
+        .collect();
+    assert_eq!(
+        published,
+        vec![
+            crate::MomentPublishedEvent {
+                moment_id: (BIG + 31).to_string(),
+                author: OWN.into(),
+                author_name: None,
+                created_at: 1_790_000_500,
+                origin: crate::MomentPublishedOrigin::Remote,
+                operation_id: None,
+            },
+            crate::MomentPublishedEvent {
+                moment_id: (BIG + 32).to_string(),
+                author: OWN.into(),
+                author_name: Some("Owner".into()),
+                created_at: 1_790_000_500,
+                origin: crate::MomentPublishedOrigin::Remote,
+                operation_id: None,
+            },
+            crate::MomentPublishedEvent {
+                moment_id: (BIG + 30).to_string(),
+                author: OWN.into(),
+                author_name: Some("Owner".into()),
+                created_at: 1_790_000_800,
+                origin: crate::MomentPublishedOrigin::Remote,
+                operation_id: None,
+            },
+        ]
+    );
+
+    // SnsTopItem_1 and moment_feed.updated remain strictly friend-only.
+    let status = core.moments_status("one").await.unwrap();
+    assert_eq!(
+        status.feed,
+        Some(crate::MomentFeedIndicator {
+            has_unread: true,
+            latest_moment_id: (BIG + 36).to_string(),
+            author: "wxid_friend".into(),
+            created_at: 1_790_000_600,
+            last_read_at: None,
+        })
+    );
+    assert_eq!(events_of(&core, EventKind::MomentFeedUpdated).len(), 1);
+
+    // Replaying the same reply emits no duplicate moment.published events.
+    core.apply_moments_reply("one", "self-b2", reply)
+        .await
+        .unwrap();
+    assert_eq!(events_of(&core, EventKind::MomentPublished).len(), 3);
+}
+
+#[test]
+fn self_published_and_newest_friend_skip_zero_id_unchanged_deleted_and_empty_author() {
+    let zero_id = post(0, OWN);
+    let mut unchanged_own = post(BIG + 50, OWN);
+    unchanged_own.no_change = 1;
+    let mut empty_xml_own = post(BIG + 51, OWN);
+    empty_xml_own.object_desc = b"<TimelineObject><username></username></TimelineObject>".to_vec();
+    let mut empty_both = post(BIG + 52, "");
+    empty_both.object_desc = b"<TimelineObject><username></username></TimelineObject>".to_vec();
+    let deleted_set = std::collections::BTreeSet::new();
+    let own_matched = crate::moments_feed_status::self_published_posts(
+        &[zero_id.clone(), unchanged_own.clone()],
+        OWN,
+        &deleted_set,
+    );
+    assert!(own_matched.is_empty());
+    // None of these can leak into the friend-only top-item indicator.
+    assert!(newest_friend_post(&[unchanged_own, empty_xml_own, empty_both], OWN).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_only_sync_reply_leaves_feed_status_and_moment_feed_updated_empty() {
+    let lab = Arc::new(MomentsLab::default());
+    let (_temporary, core) = fixture(lab);
+    let mut own = post(BIG + 40, OWN);
+    own.create_time = 1_790_000_900;
+    let reply = SyncReply {
+        commands: vec![item(SYNC_CMD_OBJECT, object_bytes_full(&own))],
+        ..Default::default()
+    };
+    core.apply_moments_reply("one", "self-only", reply)
+        .await
+        .unwrap();
+    assert_eq!(core.moments_status("one").await.unwrap().feed, None);
+    assert!(events_of(&core, EventKind::MomentFeedUpdated).is_empty());
+    assert_eq!(events_of(&core, EventKind::MomentPublished).len(), 1);
 }

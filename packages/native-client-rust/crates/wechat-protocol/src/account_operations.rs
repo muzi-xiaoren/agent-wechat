@@ -347,24 +347,6 @@ impl NativeClient {
         .await
     }
 
-    pub async fn recall_message(
-        &self,
-        request: &crate::MessageRecall,
-    ) -> Result<crate::MessageRecallReply> {
-        let request = request.clone();
-        self.account_single_rpc(
-            move |state| {
-                Ok((
-                    super::super::revoke::CGI,
-                    Cow::Borrowed(super::super::revoke::PATH),
-                    super::super::revoke::request(state, &request)?,
-                ))
-            },
-            |_, raw| super::super::revoke::response(&raw),
-        )
-        .await
-    }
-
     /// Sync per-contact typing tickets (CGI 17849, `bypinfosynctypingcontactticket`).
     pub async fn sync_typing_tickets(
         &self,
@@ -705,61 +687,51 @@ impl NativeClient {
                 &inner.public()?,
                 &computer_name,
             )?);
-            let mut long = state.long_host.clone();
-            let mut short = state.short_host.clone();
-            let mut cookie = state.cookie.clone();
-            for redirected in 0..=1 {
-                let (reply, next_cookie, _) = Self::prelogin_rpc_async_options(
-                    &options,
-                    &transport,
-                    &long,
-                    &short,
-                    763,
-                    "/cgi-bin/micromsg-bin/secautoauth",
-                    &request,
-                    &cookie,
-                    &state.auto_auth_key,
-                    None,
-                    || {
-                        let check = (|| {
-                            ensure!(
-                                !cancellation.load(Ordering::Acquire),
-                                "Account authentication cancelled before submission"
-                            );
-                            exchange.check()
-                        })();
-                        if redirected == 0 {
-                            check.map_err(|error| error.context(NativeRequestNotSubmitted))
-                        } else {
-                            check
-                        }
-                    },
-                )
-                .await?;
-                let fields = crate::protobuf::decode(&reply)?;
-                let code = crate::protobuf::base_code(&fields)?;
-                if code == -301 && redirected == 0 {
-                    (long, short) = super::super::redirect(&fields)?;
-                    cookie = next_cookie;
-                    continue;
-                }
-                crate::errors::ServiceRejected::check(
-                    crate::errors::Service::AutomaticAuthentication,
-                    code,
-                )?;
-                let mut next = super::super::reduce_auth(
-                    &reply,
-                    Some(&state),
-                    &inner,
-                    &state.device,
-                    &next_cookie,
-                )?;
-                next.long_host = long;
-                next.short_host = short;
-                next.validate()?;
-                return exchange.accept_credentials(next);
-            }
-            anyhow::bail!("AutoAuth redirect limit reached");
+            let outcome = super::super::prelogin::exchange(
+                &options,
+                &transport,
+                super::super::prelogin::PreloginInput {
+                    long_host: &state.long_host,
+                    short_host: &state.short_host,
+                    cgi: 763,
+                    path: "/cgi-bin/micromsg-bin/secautoauth",
+                    plain: &request,
+                    cookie: &state.cookie,
+                    auth_key: &state.auto_auth_key,
+                    cert: super::super::prelogin::PreloginCert::region(false),
+                },
+                super::super::prelogin::PreloginPolicy::REDIRECT_AND_CERT_SWITCH,
+                |first_attempt| {
+                    let check = (|| {
+                        ensure!(
+                            !cancellation.load(Ordering::Acquire),
+                            "Account authentication cancelled before submission"
+                        );
+                        exchange.check()
+                    })();
+                    if first_attempt {
+                        check.map_err(|error| error.context(NativeRequestNotSubmitted))
+                    } else {
+                        check
+                    }
+                },
+            )
+            .await?;
+            crate::errors::ServiceRejected::check(
+                crate::errors::Service::AutomaticAuthentication,
+                outcome.code,
+            )?;
+            let mut next = super::super::reduce_auth(
+                &outcome.reply,
+                Some(&state),
+                &inner,
+                &state.device,
+                &outcome.cookie,
+            )?;
+            next.long_host = outcome.long_host;
+            next.short_host = outcome.short_host;
+            next.validate()?;
+            exchange.accept_credentials(next)
         })
         .await
     }
@@ -1221,7 +1193,7 @@ impl NativeClient {
     {
         self.call_rpc_async(
             self.transport.clone(),
-            route,
+            (route.command(), route.path()),
             request,
             self.options.timeout,
             before_submit,
@@ -1384,9 +1356,10 @@ impl NativeClient {
             !wait_timeout.is_zero() && wait_timeout <= Duration::from_secs(120),
             "Invalid call poll wait timeout"
         );
+        let live = crate::calls::host_policy::CallHostRoute::LiveSync;
         self.call_rpc_async(
             self.transport.clone(),
-            crate::calls::host_policy::CallHostRoute::LiveSync,
+            (live.command(), live.path()),
             request,
             wait_timeout,
             before_submit,
@@ -1397,10 +1370,10 @@ impl NativeClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn call_rpc_async<F, O, C>(
+    pub(super) async fn call_rpc_async<F, O, C>(
         &self,
         transport: crate::transport::ProtocolTransport,
-        route: crate::calls::host_policy::CallHostRoute,
+        (command, path): (u16, &'static str),
         request: Vec<u8>,
         exchange_timeout: Duration,
         before_submit: F,
@@ -1412,19 +1385,17 @@ impl NativeClient {
         O: Fn(&[u8]) -> Result<()> + MaybeSend + MaybeSync + 'static,
         C: Future<Output = ()> + MaybeSend + 'static,
     {
-        use crate::calls::{
-            host_policy::{selected_policy, CallHostPolicy},
-            host_transport::{CallHostRpcError, CallHostStage},
-        };
+        use crate::calls::host_policy::{selected_policy, CallHostPolicy};
+        use crate::calls::host_transport::{CallHostRpcError, CallHostStage};
         let options = self.options.clone();
         let runner = transport.clone();
         self.run_account_exchange(&runner, move |mut parts| async move {
             let request = Zeroizing::new(request);
             let result = async {
                 let state = &mut parts.state;
-                crate::mmtls::validate_short_route(route.path())
+                crate::mmtls::validate_short_route(path)
                     .map_err(|error| CallHostRpcError::from_cause(CallHostStage::Route, &error))?;
-                let policy = selected_policy(&state.auth_snapshot, route.command())
+                let policy = selected_policy(&state.auth_snapshot, command)
                     .map_err(|_| CallHostRpcError::new(CallHostStage::Route, "policy", None))?;
                 if policy != CallHostPolicy::Ordinary {
                     return Err(CallHostRpcError::new(
@@ -1443,7 +1414,7 @@ impl NativeClient {
                 .await
                 .map_err(|error| CallHostRpcError::from_cause(CallHostStage::Handshake, &error))?;
                 let packet =
-                    crate::business::AuthenticatedPacket::prepare(state, route.command(), &request)
+                    crate::business::AuthenticatedPacket::prepare(state, command, &request)
                         .map_err(|error| {
                             CallHostRpcError::from_cause(CallHostStage::Prepare, &error)
                         })?;
@@ -1462,7 +1433,7 @@ impl NativeClient {
                 let exchange_future = crate::mmtls::short_exchange_async(
                     &short,
                     &state.short_host,
-                    route.path(),
+                    path,
                     &packet.packet,
                     exchange_timeout,
                     &*transport.http,
@@ -1482,11 +1453,8 @@ impl NativeClient {
                         CallHostRpcError::from_cause(CallHostStage::Exchange, &error).into()
                     }
                 })?;
-                let (plain, cookie) = crate::calls::host_transport::decode_verified_reply(
-                    state,
-                    route.command(),
-                    &reply,
-                )?;
+                let (plain, cookie) =
+                    crate::calls::host_transport::decode_verified_reply(state, command, &reply)?;
                 retain_reply(&plain)?;
                 if !cookie.is_empty() {
                     state.cookie = cookie;

@@ -50,6 +50,9 @@ use wechat_calls::audio::AudioFormat;
 
 #[path = "calls_actor.rs"]
 mod actor;
+#[path = "calls_camera.rs"]
+mod camera;
+use camera::{spawn_stage1_and_encoder, spawn_stage1_camera};
 
 const MAX_ID_LEN: usize = 256;
 const MAX_REQUEST_ID_LEN: usize = 128;
@@ -671,16 +674,14 @@ fn all_media_tracks(media: &MediaClient) -> Vec<CallTrack> {
     tracks
 }
 
-/// Drop blocking video subprocesses (`LocalCameraCapture`) off Tokio worker threads.
-async fn stop_video_handle(video: Option<LocalCameraCapture>) {
+/// Drop blocking video subprocesses off Tokio worker threads.
+async fn stop_video_handle<T: Send + 'static>(video: Option<T>) {
     if video.is_none() {
         return;
     }
     let _ = timeout(
         TEARDOWN_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            drop(video);
-        }),
+        tokio::task::spawn_blocking(move || drop(video)),
     )
     .await;
 }
@@ -844,9 +845,10 @@ impl ActiveMediaState {
 
     fn close(mut self, audio_tasks: &mut AudioTasks) {
         self.stop_local_audio(audio_tasks);
-        if let Some(video) = self.local_video.take() {
-            tokio::spawn(stop_video_handle(Some(video)));
-        }
+        tokio::spawn(stop_video_handle(Some((
+            self.local_video.take(),
+            self.media.receive_video,
+        ))));
         let mut socket = self.media.socket;
         tokio::spawn(async move {
             let _ = timeout(Duration::from_secs(2), socket.close(None)).await;
@@ -990,57 +992,6 @@ impl EarlyCamera {
             }
         }
     }
-}
-
-fn spawn_stage1_camera(
-    camera_id: Option<String>,
-    ffmpeg: Option<PathBuf>,
-    retire: Option<tokio::task::JoinHandle<()>>,
-    cancel: CancellationToken,
-) -> tokio::task::JoinHandle<Result<LocalCameraCapture>> {
-    tokio::spawn(async move {
-        if let Some(retire) = retire {
-            let _ = retire.await;
-        }
-        tokio::task::spawn_blocking(move || {
-            anyhow::ensure!(!cancel.is_cancelled(), "camera startup superseded");
-            let source = resolve_verified_camera_source(camera_id.as_deref(), ffmpeg.as_deref())
-                .map_err(|message| anyhow::anyhow!(message))?;
-            anyhow::ensure!(!cancel.is_cancelled(), "camera startup superseded");
-            LocalCameraCapture::start(&source, 640, 480, 15, ffmpeg.as_deref())
-        })
-        .await
-        .context("camera capture task panicked")?
-    })
-}
-
-fn spawn_stage1_and_encoder(
-    camera_id: Option<String>,
-    format: CallVideoFormat,
-    ffmpeg: Option<PathBuf>,
-    retire: Option<tokio::task::JoinHandle<()>>,
-    cancel: CancellationToken,
-) -> tokio::task::JoinHandle<Result<LocalCameraCapture>> {
-    tokio::spawn(async move {
-        if let Some(retire) = retire {
-            let _ = retire.await;
-        }
-        tokio::task::spawn_blocking(move || {
-            anyhow::ensure!(!cancel.is_cancelled(), "camera startup superseded");
-            let source = resolve_verified_camera_source(camera_id.as_deref(), ffmpeg.as_deref())
-                .map_err(|message| anyhow::anyhow!(message))?;
-            anyhow::ensure!(!cancel.is_cancelled(), "camera startup superseded");
-            let mut capture = LocalCameraCapture::start(&source, 640, 480, 15, ffmpeg.as_deref())?;
-            if cancel.is_cancelled() {
-                drop(capture);
-                anyhow::bail!("camera startup superseded");
-            }
-            capture.attach_encoder(format)?;
-            Ok(capture)
-        })
-        .await
-        .context("camera capture task panicked")?
-    })
 }
 
 fn spawn_attach_encoder_on_capture(
@@ -1251,8 +1202,7 @@ impl CameraTasks {
                 }
                 return;
             }
-            // If Stage 1 is already alive on the same camera, swap only Stage 2's
-            // wire encoder off the actor thread so mid-call renegotiations never reopen the webcam.
+            // Reuse the camera when the size matches. Resize and encode off the actor thread.
             if state.active_camera_id == desired_camera_id
                 && state
                     .local_video
@@ -1295,12 +1245,11 @@ impl CameraTasks {
         });
     }
 
-    /// Seamlessly hand off an active or booting Stage 1 `EarlyCamera` into a newly
-    /// attached connected call, attaching Stage 2 without reopening the webcam.
+    /// Hand off the ringing preview and resize capture for the negotiated track.
     /// When `state.camera_enabled` is true on a video call whose send track is not active
     /// yet (for example, dialed camera-off and toggled on while ringing before
     /// `syncCameraAfterConnect` activates the server track), a matching `EarlyCamera` is
-    /// retained in `early_slot` so track activation can adopt it without reopening the webcam.
+    /// retained in `early_slot` until track activation.
     fn adopt_early_or_start(
         &mut self,
         state: &mut ActiveMediaState,
@@ -1965,7 +1914,7 @@ pub async fn call_connect(
     // socket events sit unread during probing.
     let ffmpeg_for_probe = ffmpeg.clone();
     let probed_video_caps = tokio::task::spawn_blocking(move || {
-        video::client_video_capabilities(true, ffmpeg_for_probe.as_deref())
+        video::desktop_video_capabilities(true, ffmpeg_for_probe.as_deref())
     })
     .await
     .ok()
@@ -1980,6 +1929,7 @@ pub async fn call_connect(
         || control.video_capabilities.is_some();
     let client_video_caps = if daemon_supports_video {
         probed_video_caps
+            .map(|caps| camera::desktop_video(caps, control.video_capabilities.as_ref()))
     } else {
         None
     };

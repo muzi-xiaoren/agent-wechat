@@ -80,16 +80,21 @@ async fn contacts(
             marks,
             privacy,
             remark,
+            notes,
             labels,
             options,
         } => {
             let change = contact_requests_cli::ContactChange {
                 privacy,
                 remark,
+                notes,
                 labels,
                 marks,
             };
             contact_requests_cli::set_contact(r, id, change, options).await
+        }
+        ContactCommand::RemarkImage { id, output } => {
+            contact_requests_cli::download_remark_image(r, &id, output).await
         }
         ContactCommand::Remove { id, options } => {
             client_actions::setting(
@@ -325,6 +330,7 @@ async fn send(
         thumbnail_url,
         music,
         contact_card,
+        location,
         text,
         group_note_title,
         group_note_format,
@@ -332,6 +338,8 @@ async fn send(
         group_note_join,
         quote_message_id,
         quote_server_id,
+        quote_text,
+        quote_occurrence,
         mention,
         mention_all,
         media,
@@ -378,8 +386,19 @@ async fn send(
         let send = request_send_cli::JsonSend::new("music", thread, body, idempotency_key);
         return send.run(r, settings, detach, wait).await;
     }
+    if let Some(request) = location.request(&thread, title.clone()) {
+        request.validate()?;
+        let body = serde_json::to_value(&request)?;
+        let send = request_send_cli::JsonSend::new("location", thread, body, idempotency_key);
+        return send.run(r, settings, detach, wait).await;
+    }
     if as_set || media.items.len() > 1 {
-        let quote = client_actions::parse_quote_reference(quote_message_id, quote_server_id)?;
+        let quote = client_actions::parse_quote_reference_with_partial(
+            quote_message_id,
+            quote_server_id,
+            quote_text,
+            quote_occurrence,
+        )?;
         let batch = media_batch_cli::MediaBatchSend {
             thread,
             items: media.items,
@@ -410,6 +429,8 @@ async fn send(
         text,
         quote_message_id,
         quote_server_id,
+        quote_text,
+        quote_occurrence,
         mention,
         mention_all,
         image,
@@ -434,16 +455,7 @@ async fn messages(
     count_send: &mut bool,
 ) -> Result<Option<Value>> {
     Ok(Some(match command {
-        MessageCommand::Recall {
-            id,
-            server_id,
-            idempotency_key,
-            detach,
-            wait,
-        } => {
-            client_actions::recall(r, settings, id, server_id, idempotency_key, detach, wait)
-                .await?
-        }
+        MessageCommand::Recall(args) => recall_cli::run(r, settings, args).await?,
         MessageCommand::Transfer(command) => transfer_commands::run(r, command).await?,
         MessageCommand::RedPacket(command) => red_packet_commands::run(r, command).await?,
         MessageCommand::Watch { after, cursor_file } => {
@@ -496,10 +508,19 @@ async fn messages(
             output.message(&message)?;
             return Ok(None);
         }
-        MessageCommand::Article { id } => {
-            article_cli::run(r, &id, output).await?;
+        MessageCommand::Article(args) => {
+            article_cli::run(r, &args.id, output).await?;
             return Ok(None);
         }
+        MessageCommand::Translate(args) => {
+            translate_cli::run(r, args, output).await?;
+            return Ok(None);
+        }
+        MessageCommand::Transcribe(args) => {
+            transcribe_cli::run(r, args, output).await?;
+            return Ok(None);
+        }
+        MessageCommand::Reminders(command) => reminders_cli::run(r, command).await?,
         MessageCommand::Send(args) => {
             let (value, replayed) = send(r, settings, *args).await?;
             *count_send = !replayed;
@@ -552,30 +573,34 @@ async fn messages(
     }))
 }
 
-async fn tokens(r: &Remote, command: TokenCommand) -> Result<Value> {
+async fn tokens(r: &Remote, command: TokenCommand, output: Output) -> Result<Option<Value>> {
     match command {
-        TokenCommand::List => r.get("v1/tokens").await,
+        TokenCommand::List => {
+            let value = r.get("v1/tokens").await?;
+            output.tokens(&value)?;
+            Ok(None)
+        }
         TokenCommand::Create {
             name,
             accounts,
             scopes,
             expires_at,
-        } => {
+        } => Ok(Some(
             r.post(
                 "v1/tokens",
                 json!({"name":name,"accounts":accounts,"scopes":scopes,"expiresAt":expires_at}),
             )
-            .await
-        }
-        TokenCommand::Revoke { id } => {
+            .await?,
+        )),
+        TokenCommand::Revoke { id } => Ok(Some(
             r.request(
                 Method::DELETE,
                 &format!("v1/tokens/{}", encode(&id)),
                 None,
                 None,
             )
-            .await
-        }
+            .await?,
+        )),
     }
 }
 
@@ -631,6 +656,7 @@ pub(crate) async fn dispatch(
         }
         Command::Stickers { command } => stickers_cli::run(r, command).await?,
         Command::Me { command } => me_cli::run(r, command).await?,
+        Command::MiniProgram { command } => miniprogram_cli::run(r, command).await?,
         Command::Moments {
             command: moments_cli::MomentsCommand::Article { id },
         } => {
@@ -692,7 +718,7 @@ pub(crate) async fn dispatch(
         Command::Messages { command } => {
             return messages(r, settings, command, output, count_send).await
         }
-        Command::Tokens { command } => tokens(r, command).await?,
+        Command::Tokens { command } => return tokens(r, command, output).await,
         Command::Events {
             command,
             after,

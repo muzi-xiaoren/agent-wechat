@@ -33,6 +33,10 @@ pub struct Moment {
     pub comments: Vec<MomentComment>,
     /// Whether this account likes the post, read from the like list.
     pub liked_by_me: bool,
+    /// Whether the author pinned the post to the top of their album, as WeChat
+    /// last said: with the post for one of this account's own, or with its
+    /// author's album or pinned posts for anyone else's.
+    pub pinned: bool,
     /// Whether the post is known to be deleted: this account deleted it, or
     /// WeChat says it was deleted. Only a read by ID returns such a post;
     /// lists leave it out and its media are not served.
@@ -191,10 +195,15 @@ pub struct MomentLocation {
     pub address: Option<String>,
     /// City.
     pub city: Option<String>,
-    /// Latitude, when given.
+    /// WGS-84 latitude in degrees, when given.
     pub latitude: Option<f64>,
-    /// Longitude, when given.
+    /// WGS-84 longitude in degrees, when given.
     pub longitude: Option<f64>,
+    /// Latitude as the post has it: for most places in mainland China it is GCJ-02.
+    /// Put back in order when the post has latitude and longitude exchanged and its latitude is impossible.
+    pub wechat_latitude: Option<f64>,
+    /// Longitude as the post has it, in the same system as `wechatLatitude`.
+    pub wechat_longitude: Option<f64>,
 }
 
 /// A like.
@@ -385,6 +394,67 @@ pub struct MomentNoticesRead {
     /// WeChat's `BaseResponse` status code when the notification received a
     /// service reply, or null otherwise.
     pub service_code: Option<i32>,
+}
+
+/// The Moments feed's latest observed friend-post indicator from `SnsTopItem_1`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentFeedIndicator {
+    /// Whether the latest observed friend post has not been marked read yet.
+    pub has_unread: bool,
+    /// Latest friend post ID observed in Moments sync, an unsigned 64-bit
+    /// number written in decimal. Multiple posts between syncs coalesce to this
+    /// latest ID.
+    pub latest_moment_id: String,
+    /// Author's WeChat ID.
+    pub author: String,
+    /// Creation time of that latest post in Unix seconds.
+    pub created_at: i64,
+    /// Read-through cutoff in Unix seconds, or null when never marked read.
+    pub last_read_at: Option<i64>,
+}
+
+/// Local Moments feed and notice status read from `sns/sns.db` without
+/// querying WeChat (`GET /v1/accounts/{a}/moments/status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentsStatus {
+    /// Latest friend-post feed indicator from `SnsTopItem_1`, or null when
+    /// none has been observed yet.
+    pub feed: Option<MomentFeedIndicator>,
+    /// Number of unread interaction notices in `SnsMessage_tmp3`.
+    #[ts(type = "number")]
+    pub unread_notice_count: usize,
+}
+
+/// Maximum valid Unix-second read-through cutoff for Moments feed reads,
+/// matching the official client's `MomentsTimelineStatus` upper bound.
+pub const MAX_MOMENT_FEED_READ_UP_TO: u32 = 0x7fff_fffe;
+
+/// Outcome of cross-device notification after marking the Moments feed
+/// indicator read (`POST /v1/accounts/{a}/moments/read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentFeedReadSyncState {
+    /// No notification was needed because no feed indicator is stored.
+    NotNeeded,
+    /// Outbound cross-device `MomentsTimelineStatus` notification is not sent
+    /// by this build; the local profile was updated.
+    NotSupported,
+}
+
+/// Result of marking the stored Moments feed indicator read
+/// (`POST /v1/accounts/{a}/moments/read`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MomentFeedRead {
+    /// Whether the stored feed indicator changed from unread to read.
+    pub cleared: bool,
+    /// Stored read-through cutoff in Unix seconds, or null when no feed
+    /// indicator is stored.
+    pub up_to: Option<u32>,
+    /// Whether other devices were notified.
+    pub remote_sync: MomentFeedReadSyncState,
 }
 
 /// The `result` of a `moment_comment` operation.

@@ -157,6 +157,18 @@ impl Upstream for SimulatorUpstream {
             request: request.clone(),
         })
     }
+    fn group_pin_change_raw(
+        &self,
+        state: &mut AccountState,
+        room: &str,
+        change: &wechat_protocol::GroupPinChange,
+    ) -> Result<Vec<u8>> {
+        self.rpc(&Request::GroupPinChange {
+            session: self.session(state)?,
+            room: room.into(),
+            change: change.clone(),
+        })
+    }
     fn group_qr_code_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
         self.rpc(&Request::GroupQrCode {
             session: self.session(state)?,
@@ -286,6 +298,20 @@ impl Upstream for SimulatorUpstream {
         })?;
         Ok(())
     }
+    fn notify_session_mark(
+        &self,
+        state: &mut AccountState,
+        notification: &wechat_protocol::SessionMarkNotification,
+    ) -> Result<wechat_protocol::SessionReadReply> {
+        let _: serde_json::Value = self.rpc(&Request::SessionMark {
+            session: self.session(state)?,
+            notification: notification.clone(),
+        })?;
+        Ok(wechat_protocol::SessionReadReply {
+            accepted: true,
+            service_code: 0,
+        })
+    }
     fn notify_moment_notices_read(
         &self,
         state: &mut AccountState,
@@ -327,6 +353,20 @@ impl Upstream for SimulatorUpstream {
             .next()
             .unwrap_or(username_with_query);
         self.rpc(&Request::Avatar {
+            session: self.session(state)?,
+            username: username.into(),
+        })
+    }
+    fn download_contact_remark_image(
+        &self,
+        state: &mut AccountState,
+        address: &str,
+    ) -> Result<Vec<u8>> {
+        let username = address
+            .strip_prefix(crate::contract::REMARK_IMAGE_ADDRESS)
+            .and_then(|rest| rest.split('?').next())
+            .context("unsupported_simulator_operation")?;
+        self.rpc(&Request::ContactRemarkImage {
             session: self.session(state)?,
             username: username.into(),
         })
@@ -446,6 +486,17 @@ impl Upstream for SimulatorUpstream {
             request: FavoritesRpc::DeleteTags { ids: ids.to_vec() },
         })
     }
+    fn favorites_star(
+        &self,
+        state: &mut AccountState,
+        id: u32,
+        starred: bool,
+    ) -> Result<favorites::FavoriteChangeReply> {
+        self.rpc(&Request::Favorites {
+            session: self.session(state)?,
+            request: FavoritesRpc::Star { id, starred },
+        })
+    }
     fn favorites_add(
         &self,
         state: &mut AccountState,
@@ -538,6 +589,13 @@ impl Upstream for SimulatorUpstream {
                     _ => bail!(wechat_error::codes::UNSUPPORTED_SIMULATOR_OPERATION),
                 },
             },
+            MomentsRequest::Pin(id, pinned) => MomentsRpc::Pin {
+                id: *id,
+                pinned: *pinned,
+            },
+            MomentsRequest::PinnedPosts(username, _) => MomentsRpc::PinnedPosts {
+                username: username.clone(),
+            },
             MomentsRequest::Post(post) => MomentsRpc::Publish {
                 client_id: post.client_id.clone(),
                 create_time: post.object.create_time,
@@ -569,14 +627,43 @@ impl Upstream for SimulatorUpstream {
             }
             MomentsRequest::Post(_) => MomentsReply::Posted(Box::new(moments::decode_post(&raw)?)),
             MomentsRequest::Timeline(_) => MomentsReply::Timeline(moments::decode_timeline(&raw)?),
-            MomentsRequest::UserPage(_) => MomentsReply::UserPage(moments::decode_user_page(&raw)?),
+            MomentsRequest::UserPage(_) => MomentsReply::UserPage(
+                moments::decode_user_page(&raw)?,
+                moments::decode_user_page_pinned(&raw)?,
+            ),
+            MomentsRequest::Pin(..) => {
+                moments::decode_pin(&raw)?;
+                MomentsReply::Pinned
+            }
+            MomentsRequest::PinnedPosts(..) => {
+                MomentsReply::PinnedPosts(moments::decode_pinned(&raw)?)
+            }
             MomentsRequest::ObjectOp(..) | MomentsRequest::CdnRoutes => {
                 moments::decode_object_op(&raw)?;
                 MomentsReply::ObjectOp
             }
         })
     }
-    /// Only the synthetic article pages are served: no request leaves the process.
+    fn mini_program_info(
+        &self,
+        state: &mut AccountState,
+        app_id: &str,
+    ) -> Result<wechat_protocol::miniprogram::MiniProgramInfo> {
+        self.validate_state(state)?;
+        crate::miniprogram_fixture::info(app_id)
+    }
+    fn mini_program_package_link(
+        &self,
+        state: &mut AccountState,
+        app_id: &str,
+        version: u32,
+        md5: &str,
+    ) -> Result<wechat_protocol::miniprogram::MiniProgramPackageLink> {
+        self.validate_state(state)?;
+        crate::miniprogram_fixture::package_link(app_id, version, md5)
+    }
+    /// Only the synthetic article pages and Mini Program package are served: no request
+    /// leaves the process.
     fn public_media_http(&self) -> Option<Arc<dyn wechat_protocol::transport::HttpTransport>> {
         Some(Arc::new(crate::article_fixture::Pages))
     }

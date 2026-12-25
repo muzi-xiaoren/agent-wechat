@@ -58,7 +58,7 @@ impl Core {
         let media_quote = request
             .quote
             .as_ref()
-            .map(|reference| self.resolve_media_quote(account, &request.thread_id, reference))
+            .map(|reference| self.resolve_media_quote(account, &request.thread_id, reference, true))
             .transpose()?;
         let (source, original_url, product) = match &request.source {
             StickerSendSource::Saved { sticker_id } => {
@@ -128,7 +128,7 @@ impl Core {
                     &bytes,
                     &sticker,
                     product,
-                    media_quote,
+                    media_quote.clone(),
                 )?;
                 (content_id, source_md5, Some(source_id), xml)
             } else {
@@ -240,6 +240,10 @@ impl Core {
         }
         .into();
         row.data["result"]["serverAcceptance"] = row.data["serverAcceptance"].clone();
+        if let Some(server) = &plan.server_id {
+            row.data["serverMessageId"] = server.clone().into();
+            crate::recall_window::note_accepted(&mut row.data, chrono::Utc::now().timestamp());
+        }
         row.data["completedBytes"] = plan.offset.into();
         row.data["sourceId"] = json!(plan.source_id);
         self.store.save_media_job(account, &row)?;
@@ -274,6 +278,12 @@ impl Core {
             return self.finish_sticker_send(account, id, &plan);
         }
         ensure!(!plan.submitted, codes::STICKER_SUBMISSION_NEEDS_REVIEW);
+        if plan.offset == 0 {
+            // It may have waited in the queue; see `media_send_time.rs`.
+            // The month of its cached file goes with the time.
+            plan.created_at = wechat_protocol::wire::unix_time()?;
+            plan.cache_month.clear();
+        }
         self.validate_sticker_send_membership(account, &plan.request.source)?;
         if plan.source_id.is_none() {
             self.phase_media(account, id, "downloading")?;
@@ -300,7 +310,7 @@ impl Core {
                 &bytes,
                 &sticker,
                 None,
-                plan.media_quote,
+                plan.media_quote.clone(),
             )?;
             plan.source_id = Some(source_id);
             plan.xml = xml;
@@ -332,7 +342,7 @@ impl Core {
                     &mut state,
                     &chunk,
                     &shared,
-                    plan.media_quote,
+                    plan.media_quote.clone(),
                     &mut short_link,
                 )
             })?;
@@ -360,14 +370,16 @@ impl Core {
                 .context(codes::STICKER_SEND_REJECTED));
             }
             let ack = size.decode_acknowledgement(&raw, &chunk)?;
-            self.resume_media_state(account, id, &plan.fence)?;
             plan.offset = ack.next_offset;
             plan.probe = false;
             if plan.offset as usize == bytes.len() {
                 plan.server_id = ack.server_id;
             }
             plan.submitted = false;
+            // Record what WeChat accepted before checking for a sign-out: the
+            // local repair needs the server ID.
             self.save_sticker_send_plan(account, id, &plan)?;
+            self.resume_media_state(account, id, &plan.fence)?;
         }
         self.phase_media(account, id, "projecting")?;
         self.finish_sticker_send(account, id, &plan)
@@ -397,7 +409,7 @@ impl Core {
                 source: source.clone(),
                 offset: chunk.offset,
                 probe: chunk.probe,
-                quote,
+                quote: quote.clone(),
             };
             if let crate::long_link::LongLinkOutcome::Sent(result) = mailbox.submit(piece) {
                 // Mirror the owner's state, including any adopted cookie.
@@ -508,8 +520,23 @@ impl Core {
         row.retryable = false;
         row.error_code = None;
         row.data["profileWriteback"] = "complete".into();
+        row.data["serverMessageId"] = server.into();
         row.data["result"] = json!({"serverAcceptance":"accepted","serverMessageId":server,"messageId":message_id,"profileWriteback":"complete","officialMediaWriteback":"complete","sticker":asset});
         self.store.save_media_job(account, &row)?;
+        Ok(())
+    }
+    /// Add the stickers WeChat accepted before an interruption to their chats,
+    /// from the stored plans and images; nothing is sent. Each is tried once,
+    /// and one that can't be saved doesn't hold back the others. With
+    /// `expiring_at`, only those whose record cleanup would drop then.
+    pub(crate) fn repair_sticker_sends(
+        &self,
+        account: &str,
+        expiring_at: Option<i64>,
+    ) -> Result<()> {
+        for id in self.store.unsaved_sticker_sends(account, expiring_at)? {
+            let _ = self.repair_sticker_send(account, &id);
+        }
         Ok(())
     }
     pub(super) fn repair_sticker_send(&self, account: &str, id: &str) -> Result<bool> {
@@ -795,6 +822,172 @@ mod tests {
             ])
         }
 
+        fn queue_sticker(core: &Arc<Core>, key: &str) -> MediaJob {
+            let sticker_id = format!("{:x}", Md5::digest(GIF));
+            let request = StickerSendRequest {
+                kind: crate::StickerSendKind::Sticker,
+                thread_id: "filehelper".into(),
+                source: StickerSendSource::Saved { sticker_id },
+                quote: None,
+            };
+            core.send_sticker("one", key, request).unwrap()
+        }
+
+        /// Send a sticker that WeChat accepts while the account is being signed
+        /// out, then sign it in again.
+        async fn accepted_during_a_sign_out(core: &Arc<Core>) -> String {
+            let _worker = core.lock_media_job("one").await.unwrap();
+            let guard = core.lock_account("one").await.unwrap();
+            let job = queue_sticker(core, "accepted-during-sign-out");
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut permit = MediaAccountPermit {
+                    guard: Some(guard),
+                    runtime: tokio::runtime::Handle::current(),
+                };
+                assert!(core.store.claim_media_job("one", &job.id).unwrap());
+                let error = core
+                    .perform_sticker_send_with("one", &job.id, &mut permit, |_, chunk, _| {
+                        if chunk.probe {
+                            return sticker_reply(chunk, 0);
+                        }
+                        core.logout_local("one")?;
+                        sticker_reply(chunk, chunk.source.len())
+                    })
+                    .unwrap_err();
+                core.fail_media_job("one", &job.id, &super::super::super::classify_error(&error))
+                    .unwrap();
+                core.store.clear_runtime("one", "logged-out").unwrap();
+                job.id
+            })
+            .await
+            .unwrap()
+        }
+
+        fn saved_messages(core: &Core) -> usize {
+            let page = core.messages("one", "filehelper", None, None).unwrap();
+            page["items"].as_array().unwrap().len()
+        }
+
+        fn replies(core: &Core, id: &str) -> usize {
+            core.sticker_send_plan("one", id).unwrap().replies.len()
+        }
+
+        #[tokio::test]
+        async fn a_sticker_accepted_during_a_sign_out_keeps_its_receipt() {
+            let (_dir, core) = crate::media::storage_tests::profile_core();
+            cache_saved(&core, &format!("{:x}", Md5::digest(GIF)), GIF);
+            let id = accepted_during_a_sign_out(&core).await;
+            let stopped = core.media_job("one", &id).unwrap();
+            assert_eq!(stopped.state, "needs_review");
+            assert_eq!(stopped.result["serverAcceptance"], "accepted");
+            assert_eq!(stopped.result["profileWriteback"], "blocked");
+            assert_eq!(
+                stopped.server_message_id.as_deref(),
+                Some("9000000000000000001")
+            );
+
+            core.repair_media_writeback("one", 10).unwrap();
+            let repaired = core.media_job("one", &id).unwrap();
+            assert_eq!(repaired.state, "available");
+            assert_eq!(repaired.result["profileWriteback"], "complete");
+            assert!(repaired.result["messageId"].is_string());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sign_in_adds_an_accepted_sticker_once_without_sending() {
+            let (_dir, core) = crate::media::storage_tests::profile_core();
+            cache_saved(&core, &format!("{:x}", Md5::digest(GIF)), GIF);
+            let id = accepted_during_a_sign_out(&core).await;
+            let sent = replies(&core, &id);
+            assert_eq!(saved_messages(&core), 0);
+
+            // The sign-in doesn't wait for the save: it completes while the
+            // lock the save needs is taken.
+            let busy = core.lock_sync_replay("one").await.unwrap();
+            let state = core.account_state("one").unwrap();
+            core.profile_after_sign_in("one", &state).await.unwrap();
+            assert_eq!(core.media_job("one", &id).unwrap().state, "needs_review");
+            drop(busy);
+            for _ in 0..500 {
+                if core.media_job("one", &id).unwrap().state == "available" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let saved = core.media_job("one", &id).unwrap();
+            assert_eq!(saved.state, "available");
+            assert_eq!(saved.result["profileWriteback"], "complete");
+            assert_eq!(saved_messages(&core), 1);
+            // The plan holds every reply, so a new request would add one.
+            assert_eq!(replies(&core, &id), sent);
+
+            // Interrupted after the message was written, before the job was.
+            let mut row = core.store.media_job("one", &id).unwrap();
+            row.state = "needs_review".into();
+            row.data["profileWriteback"] = "pending".into();
+            core.store.save_media_job("one", &row).unwrap();
+            core.finish_refused_saves("one").await.unwrap();
+            assert_eq!(core.media_job("one", &id).unwrap().state, "available");
+            assert_eq!(saved_messages(&core), 1);
+            assert_eq!(replies(&core, &id), sent);
+        }
+
+        #[tokio::test]
+        async fn cleanup_adds_an_accepted_sticker_before_it_drops_the_record() {
+            let (_dir, core) = crate::media::storage_tests::profile_core();
+            cache_saved(&core, &format!("{:x}", Md5::digest(GIF)), GIF);
+            let id = accepted_during_a_sign_out(&core).await;
+            let now = chrono::Utc::now().timestamp();
+            let days = wechat_store::REVIEW_DAYS * 86_400;
+
+            // Not due yet: cleanup leaves the job alone.
+            core.guarded_retention("one", now + days - 600).await;
+            assert_eq!(core.media_job("one", &id).unwrap().state, "needs_review");
+
+            core.guarded_retention("one", now + days + 600).await;
+            assert_eq!(core.media_job("one", &id).unwrap().state, "available");
+            assert_eq!(saved_messages(&core), 1);
+        }
+
+        #[tokio::test]
+        async fn a_sticker_that_cannot_be_saved_is_tried_once_and_holds_nothing_back() {
+            let (_dir, core) = crate::media::storage_tests::profile_core();
+            cache_saved(&core, &format!("{:x}", Md5::digest(GIF)), GIF);
+            // The broken one is older, so it is tried first.
+            let ids = {
+                let _worker = core.lock_media_job("one").await.unwrap();
+                [
+                    ("broken", "9000000000000000002", "needs_review"),
+                    ("failed-write", "9000000000000000003", "failed"),
+                ]
+                .map(|(key, server_id, state)| {
+                    let id = queue_sticker(&core, key).id;
+                    let mut plan = core.sticker_send_plan("one", &id).unwrap();
+                    plan.server_id = Some(server_id.into());
+                    core.save_sticker_send_plan("one", &id, &plan).unwrap();
+                    let mut row = core.store.media_job("one", &id).unwrap();
+                    row.state = state.into();
+                    core.store.save_media_job("one", &row).unwrap();
+                    id
+                })
+            };
+            assert_eq!(core.store.unsaved_sticker_sends("one", None).unwrap(), ids);
+            let [broken, failed] = ids;
+            let plan = core.sticker_send_plan("one", &broken).unwrap();
+            let source = plan.source_id.unwrap();
+            assert!(core.store.delete_media_source("one", &source).unwrap());
+            let before = core.store.media_job("one", &broken).unwrap();
+            core.finish_refused_saves("one").await.unwrap();
+
+            assert_eq!(core.media_job("one", &failed).unwrap().state, "available");
+            assert_eq!(saved_messages(&core), 1);
+            // Unchanged, so its 7 days keep running.
+            let after = core.store.media_job("one", &broken).unwrap();
+            assert_eq!(after.state, "needs_review");
+            assert_eq!(after.updated_at, before.updated_at);
+        }
+
         #[tokio::test]
         async fn long_link_ack_then_short_link_continues_at_confirmed_offset() {
             let (_dir, core) = crate::media::storage_tests::profile_core();
@@ -845,7 +1038,7 @@ mod tests {
                                 push.send_sticker_chunk(
                                     &piece.borrowed(),
                                     registration.mailbox.sticker_chunk_size,
-                                    piece.quote,
+                                    piece.quote.clone(),
                                 )
                             })
                             .unwrap();
@@ -862,7 +1055,41 @@ mod tests {
                 .unwrap();
                 owner.join().unwrap();
                 assert_eq!(offsets, [131072]);
-                assert_eq!(core.media_job("one", &job.id).unwrap().state, "available");
+                let done = core.media_job("one", &job.id).unwrap();
+                assert_eq!(done.state, "available");
+                assert_eq!(
+                    done.server_message_id.as_deref(),
+                    Some("9000000000000000001")
+                );
+                assert_eq!(done.result["serverMessageId"], "9000000000000000001");
+                let job_events: Vec<wechat_store::JobUpdatedEvent> = core
+                    .store
+                    .events("one", 0, 100)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event.kind == wechat_store::EventKind::JobUpdated.as_str())
+                    .map(|event| serde_json::from_value(event.data).unwrap())
+                    .filter(|event: &wechat_store::JobUpdatedEvent| event.id == job.id)
+                    .collect();
+                assert!(
+                    job_events.iter().any(|event| {
+                        event.phase == "submitting" && event.server_message_id.is_none()
+                    }),
+                    "expected pre-acceptance job.updated event with serverMessageId = None: {job_events:?}"
+                );
+                assert!(
+                    job_events.iter().any(|event| {
+                        event.phase == "submitting"
+                            && event.server_message_id.as_deref() == Some("9000000000000000001")
+                    }),
+                    "expected post-acceptance job.updated event with serverMessageId set: {job_events:?}"
+                );
+                let final_event = job_events.last().unwrap();
+                assert_eq!(final_event.state, "available");
+                assert_eq!(
+                    final_event.server_message_id.as_deref(),
+                    Some("9000000000000000001")
+                );
             })
             .await
             .unwrap();
@@ -931,9 +1158,29 @@ mod tests {
             assert_eq!(source.sha256, digest(bytes));
             assert_eq!(owned, bytes);
 
-            plan.server_id = Some((9_000_000_000_000_000_001_u64 + index as u64).to_string());
+            let expected_server = (9_000_000_000_000_000_001_u64 + index as u64).to_string();
+            assert_eq!(
+                core.media_job("one", &job.id).unwrap().server_message_id,
+                None
+            );
+            plan.server_id = Some(expected_server.clone());
+            core.save_sticker_send_plan("one", &job.id, &plan).unwrap();
+            assert_eq!(
+                core.media_job("one", &job.id)
+                    .unwrap()
+                    .server_message_id
+                    .as_deref(),
+                Some(expected_server.as_str())
+            );
             core.finish_sticker_send("one", &job.id, &plan).unwrap();
             let job = core.media_job("one", &job.id).unwrap();
+            assert_eq!(
+                job.server_message_id.as_deref(),
+                Some(expected_server.as_str())
+            );
+            assert_eq!(job.result["serverMessageId"], expected_server);
+            let stored = core.store.media_job("one", &job.id).unwrap();
+            assert!(stored.data["acceptedTimes"][&expected_server].is_i64());
             let asset: MediaAsset = serde_json::from_value(job.result["sticker"].clone()).unwrap();
             assert_eq!(asset.content_type.as_deref(), Some(mime));
             assert_eq!(asset.filename.as_deref(), Some(filename.as_str()));
@@ -1101,6 +1348,10 @@ mod tests {
         );
         // Sent job's asset still serves the submitted WXGF bytes cleanly.
         let finished = core.media_job("one", &alt_job.id).unwrap();
+        assert_eq!(
+            finished.server_message_id.as_deref(),
+            Some("9000000000000000099")
+        );
         let asset: MediaAsset = serde_json::from_value(finished.result["sticker"].clone()).unwrap();
         assert_eq!(core.media_content("one", &asset.id).unwrap().bytes, WXGF);
     }

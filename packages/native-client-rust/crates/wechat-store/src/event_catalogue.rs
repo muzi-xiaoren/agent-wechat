@@ -67,7 +67,7 @@ event_kinds! {
     /// A message was recalled, by its sender or by this account.
     MessageRecalled = "message.recalled", Consumer;
     /// A chat's entry in the chat list changed, such as its pin, fold or
-    /// mute setting. Read the chat again.
+    /// mute setting or an unread mark. Read the chat again.
     ThreadUpdated = "thread.updated", Consumer;
     /// Messages in a chat were marked read, here or on another device.
     ThreadReadState = "thread.read-state", Consumer;
@@ -110,6 +110,15 @@ event_kinds! {
     MomentNoticeRemoved = "moment_notice.removed", Consumer;
     /// Moments notices were marked read, here or on another device.
     MomentNoticeRead = "moment_notice.read", Consumer;
+    /// A newer unread friend Moments post was observed in Moments sync;
+    /// multiple friend posts between syncs coalesce to only the latest post.
+    /// Self-authored posts emit `moment.published` instead.
+    MomentFeedUpdated = "moment_feed.updated", Consumer;
+    /// The Moments feed indicator was marked read, here or on another device.
+    MomentFeedRead = "moment_feed.read", Consumer;
+    /// This account published a Moments post, observed locally from this
+    /// daemon's publish reply or via Moments sync.
+    MomentPublished = "moment.published", Consumer;
     /// The persistent connection to WeChat connected or is reconnecting.
     AccountPush = "account.push", Diagnostic;
     /// Sync commands could not be projected into the profile.

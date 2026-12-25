@@ -7,7 +7,7 @@
 //!   and region via opcode 1 (`ModUserInfo`, `BitFlag = 0x80`), and pat suffix
 //!   via opcode 222 (`ModPatSuffixOplog`).
 //! - Uploading a new own avatar via CGI 157 (`uploadhdheadimg`, direct chunked
-//!   `UploadMode = 0`, 8 KiB chunks).
+//!   `UploadMode = 0`, sequential chunks up to 192 KiB with mid-stream fallback).
 //! - Reading and revoking/resetting the account's own QR code via CGI 168
 //!   (`getqrcode`, `OpCode = 0` or `2`).
 //!
@@ -19,6 +19,10 @@ use crate::{
 };
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
+
+#[path = "own_profile_sync.rs"]
+mod own_profile_sync;
+pub use own_profile_sync::*;
 
 /// CGI number of `getprofile`.
 pub const GET_PROFILE_CGI: u16 = 302;
@@ -37,8 +41,12 @@ pub const OWN_QR_CODE_CGI: u16 = 168;
 /// Path of `getqrcode`.
 pub const OWN_QR_CODE_PATH: &str = "/cgi-bin/micromsg-bin/getqrcode";
 
-/// Standard chunk size for direct `uploadhdheadimg` uploads (8 KiB).
-pub const AVATAR_UPLOAD_CHUNK_BYTES: usize = 8192;
+/// Maximum chunk size for direct `uploadhdheadimg` uploads (192 KiB, leaving
+/// headroom below the gateway's 256 KiB short-link POST limit even for
+/// incompressible PNG payloads plus protobuf, envelope, and MMTLS framing;
+/// `NativeClient::upload_own_avatar` steps down to 60 KiB or 8 KiB on
+/// retryable transport failures).
+pub const AVATAR_UPLOAD_CHUNK_BYTES: usize = 192 * 1024;
 /// Maximum encoded avatar payload accepted for upload (10 MiB).
 pub const MAX_AVATAR_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum QR image bytes accepted from CGI 168 (2 MiB).
@@ -54,9 +62,6 @@ pub const MAX_PAT_SUFFIX_BYTES: usize = 16;
 /// Maximum UTF-8 byte length of one region component (country, province, city).
 pub const MAX_REGION_PART_BYTES: usize = 64;
 
-/// `ModUserInfo` `BitFlag` set by official clients when updating gender,
-/// region, signature and personal card via oplog opcode 1.
-const MOD_USER_INFO_PERSON_CARD_BITFLAG: u32 = 0x80;
 /// `HeadImgType` for the account's own normal avatar in `uploadhdheadimg`.
 const HEAD_IMG_TYPE_OWN: u32 = 1;
 
@@ -188,13 +193,13 @@ pub struct OwnProfileOplogReply {
 /// One chunk submitted to CGI 157 (`uploadhdheadimg`, direct `UploadMode = 0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvatarUploadChunk {
-    /// Total encoded JPEG size in bytes (`TotalLen`).
+    /// Total encoded image size in bytes (`TotalLen`).
     pub total_len: u32,
     /// Byte offset of `data` (`StartPos`).
     pub start_pos: u32,
     /// Chunk bytes (up to [`AVATAR_UPLOAD_CHUNK_BYTES`]).
     pub data: Vec<u8>,
-    /// Lowercase hex MD5 of the complete JPEG payload (`ImgHash` / `FinalImgMd5sum`).
+    /// Lowercase hex MD5 of the complete image payload (`ImgHash` / `FinalImgMd5sum`).
     pub md5_hex: String,
 }
 
@@ -233,15 +238,15 @@ impl UploadedAvatar {
     }
 }
 
-/// Visual style requested from CGI 168 (`getqrcode`) for the account's own QR code.
+/// Wire style constant requested from CGI 168 (`getqrcode`) for the account's own QR code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnQrCodeStyle {
-    /// Classic style (`Style = 0`); WeChat typically returns both image bytes and URL.
+    /// Legacy server-rendered style (`Style = 0`); WeChat returns a server-styled image in field 2.
     #[default]
     Classic,
-    /// Colorful/modern style (`Style = 994`); WeChat may return URL only so the
-    /// client renders the QR image locally.
+    /// Client-rendered style sentinel (`Style = 994`); WeChat returns the QR URL in field 9 so the
+    /// client renders monochrome or colorful QR styles locally.
     Colorful,
 }
 
@@ -360,14 +365,7 @@ pub fn decode_get_profile(raw: &[u8]) -> Result<OwnProfile> {
     if let Some(ext_raw) = p::optional_data(&fields, 3)? {
         let ext = p::decode(ext_raw)?;
         if let Some(sns_raw) = p::optional_data(&ext, 1)? {
-            let sns = p::decode(sns_raw)?;
-            out.moments = OwnMomentsProfile {
-                sns_flag: optional_u32(&sns, 1)?,
-                sns_bg_img_id: optional_text(&sns, 2)?,
-                sns_bg_object_id: optional_u64(&sns, 3)?,
-                sns_flag_ex: optional_u32(&sns, 4)?,
-                sns_privacy_recent: optional_u32(&sns, 5)?,
-            };
+            out.moments = own_profile_sync::decode_sns_user_info(sns_raw)?;
         }
         out.big_head_img_url = optional_text(&ext, 9)?;
         out.small_head_img_url = optional_text(&ext, 10)?;
@@ -435,7 +433,7 @@ fn encode_single_oplog(op: &OwnProfileOplog) -> Result<(u32, Vec<u8>)> {
                 );
             }
             let payload = p::message(&[
-                p::uint(1, u64::from(MOD_USER_INFO_PERSON_CARD_BITFLAG)),
+                p::uint(1, u64::from(MOD_USER_INFO_BIT_PERSON_CARD)),
                 p::bytes(2, &sk_string("")),
                 p::bytes(3, &sk_string("")),
                 p::uint(4, 0),

@@ -37,7 +37,10 @@ use wechat_call_client::{
     media::MediaClient,
     synthetic_audio::{AudioSinkSpec, AudioSourceSpec, CallAudioIo},
     transport::{event_json, parse_call_event_str, send_json},
-    video::{client_video_capabilities_with_receive, CameraSource, LocalVideoCapture},
+    video::{
+        adopt_host_video_limits, client_video_capabilities_with_receive, CameraSource,
+        LocalVideoCapture,
+    },
 };
 use wechat_calls::audio::AudioFormat;
 use wechat_core::{
@@ -792,9 +795,8 @@ async fn start_detached(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file.try_clone()?))
         .stderr(Stdio::from(log_file));
-    wechat_platform::detach(&mut cmd);
-
-    let mut child = cmd.spawn().context("cannot launch call session process")?;
+    let mut child =
+        crate::daemon::detached::spawn(&mut cmd).context("cannot launch call session process")?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let wait_for_ready = options.ready;
     let startup = local_commands::wait_for_session_startup(
@@ -1998,8 +2000,10 @@ async fn submit_ready(
     let video_caps = if enable {
         let daemon_video =
             control.capabilities.direct_video || control.capabilities.conference_video;
+        let host_video = control.video_capabilities.clone();
         tokio::task::spawn_blocking(move || {
             client_video_capabilities_with_receive(daemon_video, None, Some(vec![receive_codec]))
+                .map(|caps| adopt_host_video_limits(caps, host_video.as_ref()))
         })
         .await
         .context("video capability probe failed")?

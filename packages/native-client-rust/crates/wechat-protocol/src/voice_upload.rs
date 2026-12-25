@@ -8,9 +8,9 @@ use anyhow::{ensure, Result};
 
 /// Encoded SILK bytes carried by one `uploadvoice` request. A short-link
 /// request travels in one MMTLS record of at most 65,519 plaintext bytes,
-/// including the route, packet header and envelope, so a 60-second note (about
-/// 126-131 KB from the bundled 16 kbit/s profile) cannot use one request. 32 KiB
-/// matches the `downloadvoice` range size and leaves room for that overhead.
+/// including the route, packet header and envelope, so a long note (up to
+/// about 160 KB from the bundled encoder) cannot use one request. 32 KiB matches
+/// the `downloadvoice` range size and leaves room for that overhead.
 pub const VOICE_UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
 
 /// One voice note submitted through `uploadvoice`. A note of at most
@@ -94,6 +94,12 @@ impl<'a> VoiceUpload<'a> {
 
     /// Build the request for the next unsent range.
     pub fn request(&self, state: &AccountState) -> Result<Vec<u8>> {
+        ensure!(
+            self.quote
+                .as_ref()
+                .is_none_or(|quote| quote.partial_text().is_none()),
+            "unsupported_quote_send_kind"
+        );
         let range = self.range();
         let chunk = &self.encoded[range.clone()];
         let client = self.client_id.as_bytes();
@@ -123,7 +129,7 @@ impl<'a> VoiceUpload<'a> {
             parts.push(p::bytes(18, &p::buffer(client)));
         }
         parts.push(p::bytes(21, &[]));
-        if let Some(quote) = self.quote {
+        if let Some(quote) = &self.quote {
             // Official Android 8.0.80 sends <extcommoninfo> in CGI 127 field 24 on every piece.
             parts.push(quote.request_field(24));
         }

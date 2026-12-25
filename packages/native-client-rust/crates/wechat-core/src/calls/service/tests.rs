@@ -2314,3 +2314,55 @@ async fn shared_clock_single_long_gop_overflow_drops_until_next_keyframe() {
         "expected video.keyframe_requested when synced queue drops non-JPEG frames"
     );
 }
+
+#[test]
+fn direct_sends_support_hd_by_default_with_both_client_dimensions() {
+    let (backend, _attempts) = FakeBackend::new();
+    let service = CallService::new(backend);
+    let caps = CallCapabilities {
+        direct_video: true,
+        ..Default::default()
+    };
+    let codec = CallVideoCodec::H265;
+    let mut video = CallVideoCapabilities {
+        send_codecs: vec![codec],
+        receive_codecs: vec![codec],
+        max_width: Some(1920),
+        max_height: Some(1080),
+        max_fps: Some(30),
+    };
+    let size = |format: Option<CallVideoFormat>| {
+        let f = format.unwrap();
+        (f.max_width, f.max_height, f.max_fps)
+    };
+    let expected = (1920, 1080, 24);
+    let host = service.host_video_capabilities(caps).unwrap();
+    assert_eq!(
+        (host.max_width, host.max_height, host.max_fps),
+        (Some(expected.0), Some(expected.1), Some(expected.2))
+    );
+    let (send, receive) = service.negotiate_video_formats(codec, Some(&video), "peer");
+    assert_eq!(size(send), expected);
+    assert_eq!(size(receive), expected);
+    assert_eq!(send.unwrap().bitrate_kbps, None);
+    let (room_send, room_receive) =
+        service.negotiate_video_formats(codec, Some(&video), "room@chatroom");
+    assert_eq!(size(room_send), (640, 480, 15));
+    assert_eq!(size(room_receive), (640, 480, 15));
+    video.max_fps = Some(10);
+    for (w, h, expected) in [
+        (None, None, (640, 480, 10)),
+        (Some(1280), None, (640, 480, 10)),
+        (None, Some(720), (640, 480, 10)),
+        (Some(320), Some(180), (320, 180, 10)),
+        (Some(1280), Some(720), (1280, 720, 10)),
+    ] {
+        video.max_width = w;
+        video.max_height = h;
+        let (send, _) = service.negotiate_video_formats(codec, Some(&video), "peer");
+        assert_eq!(size(send), expected);
+    }
+    assert_eq!(wechat_call_contracts::video_send_kbps(320, 180), 500);
+    assert_eq!(wechat_call_contracts::video_send_kbps(1280, 720), 1500);
+    assert_eq!(wechat_call_contracts::video_send_kbps(1920, 1080), 3375);
+}

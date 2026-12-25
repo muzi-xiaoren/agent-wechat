@@ -30,12 +30,16 @@ fn executed_sql_across_store_operations_has_no_disallowed_plans() {
         )
         .unwrap();
     let _ = store.access_tokens().unwrap();
+    store
+        .touch_token_last_used(&tok.id, unix_seconds())
+        .unwrap();
     let _ = store.revoke_token(&tok.id).unwrap();
     let _ = store.account_settings("a").unwrap();
 
     // Runtime & #1212 prefix queries
     store.put_runtime("a", "desired", b"connected").unwrap();
     let _ = store.runtime("a", "desired").unwrap();
+    let _ = store.runtime_while_signed_in("a", "desired").unwrap();
     let _ = store.runtime_prefix("a", "received-media:", 10).unwrap();
     let _ = store.runtime_prefix("a", "received-voice:", 10).unwrap();
     let _ = store.runtime_prefix("a", "\u{10FFFF}", 10).unwrap();
@@ -60,6 +64,33 @@ fn executed_sql_across_store_operations_has_no_disallowed_plans() {
         .unwrap();
     let _ = store.queued_media_jobs("a").unwrap();
     let _ = store.pending_media_projections("a").unwrap();
+    store
+        .create_media_job(
+            "a",
+            "job-proj",
+            "send:proj-guard",
+            &"0".repeat(64),
+            "send",
+            &json!({}),
+            b"p",
+        )
+        .unwrap();
+    assert!(store.claim_media_job("a", "job-proj").unwrap());
+    let _ = store.cancel_media_job("a", "job-proj").unwrap();
+    let _ = store.recover_media_jobs("a").unwrap();
+    let cancelled = store.media_job("a", "job-proj").unwrap();
+    let _ = store
+        .save_media_job_projection(
+            "a",
+            &cancelled,
+            wechat_store::MediaJobProjection {
+                profile_projection: "not_applicable",
+                message_ids: &[],
+                official_media_writeback: "unsupported",
+            },
+        )
+        .unwrap();
+    let _ = store.retry_media_job("a", "job-proj").unwrap();
     let _ = store.media_assets("a", "msg-1").unwrap();
     let _ = store.pending_recall_projections("a").unwrap();
     let _ = store.pending_recall_markers("a").unwrap();

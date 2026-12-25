@@ -18,6 +18,7 @@
 // exists to check behavior, such as a retry or a sync, never for one whose point is how
 // a state looks.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
+import { accessKeysScenes } from "./access-keys-scenes.mjs";
 import { appMessageScenes } from "./app-message-scenes.mjs";
 import { articleScenes } from "./article-scenes.mjs";
 import { CRASHED_HUB_SETTINGS, LEFTOVER_HUB_SETTINGS, OFFICIAL_CONFLICT_HUB_SETTINGS, STOPPED_HUB_SETTINGS, desktopBridge } from "./desktop.mjs";
@@ -34,12 +35,16 @@ import { redPacketScenes } from "./red-packet-scenes.mjs";
 import { groupExtrasScenes } from "./group-extras-scenes.mjs";
 import { foldScenes } from "./fold-scenes.mjs";
 import { favoritesScenes } from "./favorites-scenes.mjs";
+import { markedUnreadScenes } from "./marked-unread-scenes.mjs";
 import { mediaGroupScenes } from "./media-group-scenes.mjs";
 import { mediaReplyScenes } from "./media-reply-scenes.mjs";
+import { locationScenes } from "./location-scenes.mjs";
+import { partialQuoteScenes } from "./partial-quote-scenes.mjs";
 import { meScenes } from "./me-scenes.mjs";
 import { momentsScenes } from "./moments-scenes.mjs";
 import { FIXED_TIME, assertLightboxCentered, expectDirectHeaderLayout, row, standardWorld, viewports } from "./shared.mjs";
 import { patScenes } from "./pat-scenes.mjs";
+import { sendRetryScenes } from "./send-retry-scenes.mjs";
 import { stickerScenes } from "./sticker-scenes.mjs";
 
 export { FIXED_TIME, encodeWxcmJpeg, prepareCallScene, standardWorld, viewports };
@@ -746,6 +751,7 @@ export const scenes = [
   ...contactScenes,
   ...groupExtrasScenes,
   ...foldScenes,
+  ...markedUnreadScenes,
   {
     name: "contacts",
     route: "contacts",
@@ -1436,5 +1442,9 @@ export const scenes = [
   ...redPacketScenes,
   ...mediaGroupScenes,
   ...mediaReplyScenes,
+  ...locationScenes,
+  ...partialQuoteScenes,
   ...meScenes,
+  ...accessKeysScenes,
+  ...sendRetryScenes,
 ];

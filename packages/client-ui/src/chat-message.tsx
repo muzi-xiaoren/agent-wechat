@@ -21,6 +21,7 @@ import { patTargetOf } from "./pats.ts";
 import { PendingMessage, type PendingStatus } from "./pending-send.tsx";
 import { isMediaReply, quotedText } from "./quote-preview.ts";
 import { PendingQuote, QuotedReply } from "./quoted-reply.tsx";
+import { canPartialQuoteMessage, formatPartialQuoteText, type ReplyDraft } from "./selection-quote.ts";
 import type { PendingSend } from "./session.ts";
 import { SharedLink } from "./shared-link.tsx";
 import { SystemNotice } from "./system-notice.tsx";
@@ -75,7 +76,19 @@ export function SearchResults({
   );
 }
 
-export function Pending({ send, check, cancel, dismiss }: { send: PendingSend; check: () => Promise<void>; cancel: () => Promise<void>; dismiss: () => void }) {
+export function Pending({
+  send,
+  check,
+  retry,
+  cancel,
+  dismiss,
+}: {
+  send: PendingSend;
+  check: () => Promise<void>;
+  retry?: () => Promise<void>;
+  cancel: () => Promise<void>;
+  dismiss: () => void;
+}) {
   const [busy, setBusy] = useState(false);
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -86,15 +99,18 @@ export function Pending({ send, check, cancel, dismiss }: { send: PendingSend; c
     }
   };
   const state = send.intent?.state;
-  const uncertain = send.uncertain || state === "needs_review";
-  const failed = state === "rejected" || state === "failed";
+  const uncertain = Boolean(send.uncertain) || state === "needs_review";
+  const failed = !uncertain && (state === "rejected" || state === "failed" || Boolean(send.failed));
+  const canRetry = failed && !state && Boolean(send.retrySubmission) && Boolean(retry);
+  const sendState = state || (uncertain ? "uncertain" : failed ? "failed" : "submitting");
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     setSlow(false);
+    if (uncertain || failed) return;
     // Texts settle through hub events. If those are late, offer to ask.
     const timer = setTimeout(() => setSlow(true), 20_000);
     return () => clearTimeout(timer);
-  }, [state]);
+  }, [sendState, uncertain, failed]);
   const status: PendingStatus = uncertain
     ? { kind: "uncertain" }
     : failed
@@ -110,26 +126,34 @@ export function Pending({ send, check, cancel, dismiss }: { send: PendingSend; c
     <PendingMessage
       status={status}
       busy={busy}
-      data-send-state={state || (send.uncertain ? "uncertain" : "submitting")}
+      data-send-state={sendState}
       note={
-        uncertain
-          ? t("media.checkConversationBeforeSendingAgain")
-          : failed
-            ? t("media.notSent")
-            : slow && state === "accepted"
-              ? t("media.acceptedLoadingMessage")
-              : undefined
+        uncertain ? (
+          <>
+            {t("media.checkConversationBeforeSendingAgain")}
+            {send.error && <small className="send-explanation">{send.error}</small>}
+          </>
+        ) : failed ? (
+          send.error || t("media.notSent")
+        ) : slow && state === "accepted" ? (
+          t("media.acceptedLoadingMessage")
+        ) : undefined
       }
       actions={
         (uncertain || failed || slow) && (
           <>
             {!failed && (
-              <button disabled={busy} onClick={() => void run(check)}>
+              <button type="button" disabled={busy} onClick={() => void run(check)}>
                 {t("main.checkStatus")}
               </button>
             )}
+            {canRetry && retry && (
+              <button type="button" disabled={busy} onClick={() => void run(retry)}>
+                {t("media.retry")}
+              </button>
+            )}
             {(uncertain || failed) && (
-              <button disabled={busy} onClick={dismiss}>
+              <button type="button" disabled={busy} onClick={dismiss}>
                 {t("main.dismiss")}
               </button>
             )}
@@ -145,30 +169,21 @@ export function Pending({ send, check, cancel, dismiss }: { send: PendingSend; c
   );
 }
 
-export function ReplyPreview({
-  message,
-  name,
-  invalid,
-  cancel,
-}: {
-  message: NativeMessage;
-  name: (id: string) => string;
-  invalid: boolean;
-  cancel: () => void;
-}) {
+export function ReplyPreview({ reply, name, invalid, cancel }: { reply: ReplyDraft; name: (id: string) => string; invalid: boolean; cancel: () => void }) {
+  const { message, partial } = reply;
   const navigation = useConversationNavigation();
   const sender = message.direction === "outgoing" ? t("main.you") : name(message.senderId || message.threadId);
+  const previewText = partial ? formatPartialQuoteText(partial) : quotedText(message);
   return (
-    <div className="composer-reply" role="region" aria-label={t("main.replyingMessage")}>
-      <Icon name="reply" />
+    <div className="composer-reply" role="region" aria-label={partial ? t("quotedReply.quotedExcerpt") : t("main.replyingMessage")}>
+      <Icon name={partial ? "quote" : "reply"} />
       <button className="reply-source" onClick={() => void navigation?.jump(message)}>
-        <strong>{sender}</strong>
+        <strong>
+          {sender}
+          {partial && <span className="reply-excerpt-badge">{t("quotedReply.excerpt")}</span>}
+        </strong>
         <span>
-          {invalid
-            ? message.recall
-              ? t("main.messageRecalled")
-              : t("main.messageUnavailable")
-            : emojiText(quotedText(message).replace(/\s+/g, " ").slice(0, 240))}
+          {invalid ? (message.recall ? t("main.messageRecalled") : t("main.messageUnavailable")) : emojiText(previewText.replace(/\s+/g, " ").slice(0, 240))}
         </span>
       </button>
       <Button icon="close" label={t("main.cancelReply")} onClick={cancel} />
@@ -279,7 +294,7 @@ export function Message({
               <div className="bubble recalled">{recallText(m)}</div>
             ) : presentation === "text" ? (
               <div className="bubble">
-                <p>
+                <p data-partial-quote-message-id={canPartialQuoteMessage(m) ? m.id : undefined}>
                   {textLink ? (
                     <a href={textLink.href} target="_blank" rel="noopener noreferrer">
                       {m.body}
@@ -303,7 +318,9 @@ export function Message({
                     {t("main.forwardedMessages")}
                   </div>
                 )}
-                <p>{emojiText(m.body || (presentation === "reply" ? t("main.replyTextUnavailable") : t("main.forwardedContentUnavailable")))}</p>
+                <p data-partial-quote-message-id={presentation === "reply" && canPartialQuoteMessage(m) ? m.id : undefined}>
+                  {emojiText(m.body || (presentation === "reply" ? t("main.replyTextUnavailable") : t("main.forwardedContentUnavailable")))}
+                </p>
               </div>
             ) : presentation === "link" && m.link ? (
               <SharedLink message={m} connection={connection} />

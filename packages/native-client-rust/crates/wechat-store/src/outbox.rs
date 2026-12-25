@@ -50,6 +50,21 @@ impl Store {
             Ok(())
         })
     }
+    /// Forget the notification of an earlier read through the same message, so
+    /// that reading a chat marked unread since is sent as a new one.
+    pub fn forget_read_notification(&self, account: &str, key: &str) -> Result<()> {
+        use crate::retention::{key_digest, READ_NOTIFICATION};
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM runtime WHERE key=?1", [key])?;
+            tx.execute(
+                "DELETE FROM retired_keys WHERE family=?1 AND digest=?2",
+                params![READ_NOTIFICATION, key_digest(READ_NOTIFICATION, key)],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
     /// Retire the read recovery intent only together with its public event.
     pub fn finish_read_projection(
         &self,
@@ -133,7 +148,10 @@ impl Store {
             Ok(())
         })
     }
-    pub fn send_by_key(&self, account: &str, key: &str) -> Result<SendIntent> {
+    /// Look up a text send by idempotency key. Returns `Ok(None)` only when no
+    /// text send exists and the key was not retired; returns `Err` for retired
+    /// keys (`idempotency_key_expired`), missing accounts, or store errors.
+    pub fn find_send_by_key(&self, account: &str, key: &str) -> Result<Option<SendIntent>> {
         self.control(account, |db| {
             let id: Option<String> = db
                 .query_row(
@@ -144,17 +162,41 @@ impl Store {
                 .optional()?;
             let Some(id) = id else {
                 crate::retention::ensure_key_live(db, crate::retention::SEND_KEY, key)?;
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                return Ok(None);
             };
-            super::operations::read_send(db, account, &id)
+            Ok(Some(super::operations::read_send(db, account, &id)?))
         })
     }
+    pub fn send_by_key(&self, account: &str, key: &str) -> Result<SendIntent> {
+        self.find_send_by_key(account, key)?
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
+    }
     pub fn claim_send(&self, account: &str, id: &str) -> Result<bool> {
-        self.control(account,|db|{
-            let tx=db.transaction()?;
-            let changed=tx.execute("UPDATE outbox SET state='submitting' WHERE id=?1 AND state='queued' AND EXISTS(SELECT 1 FROM runtime WHERE key='desired' AND value=CAST('connected' AS BLOB)) AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')",[id])?;
-            if changed==1 {event(&tx,&super::operations::read_send(&tx,account,id)?)?;}
-            tx.commit()?;Ok(changed==1)
+        self.claim_send_as(account, id, None)
+    }
+    /// Claim a queued send for submission and, in the same transaction, replace its sealed
+    /// payload with what is about to be submitted. Nothing changes if it can't be claimed.
+    pub fn claim_send_with(&self, account: &str, id: &str, payload: &[u8]) -> Result<bool> {
+        self.claim_send_as(account, id, Some(payload))
+    }
+    fn claim_send_as(&self, account: &str, id: &str, payload: Option<&[u8]>) -> Result<bool> {
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            let changed = tx.execute(
+                concat!(
+                    "UPDATE outbox SET state='submitting',payload=COALESCE(?2,payload) ",
+                    "WHERE id=?1 AND state='queued' ",
+                    "AND EXISTS(SELECT 1 FROM runtime ",
+                    "WHERE key='desired' AND value=CAST('connected' AS BLOB)) ",
+                    "AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')"
+                ),
+                params![id, payload],
+            )?;
+            if changed == 1 {
+                event(&tx, &super::operations::read_send(&tx, account, id)?)?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
         })
     }
     pub fn cancel_send(&self, account: &str, id: &str) -> Result<SendIntent> {
@@ -249,6 +291,36 @@ mod tests {
         );
     }
     #[test]
+    fn a_forgotten_read_notification_can_be_sent_again() {
+        use crate::retention::{key_digest, READ_NOTIFICATION};
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        store.create_account("a").unwrap();
+        let key = |digit: &str| format!("thread-read-notification:{}", digit.repeat(64));
+        let begin = |key: &str| store.begin_read_notification("a", key, b"sealed", None);
+        for sent in [key("a"), key("b")] {
+            begin(&sent).unwrap();
+            assert!(begin(&sent).is_err());
+        }
+        // Retention removes a receipt and keeps only its digest.
+        store
+            .control("a", |db| {
+                db.execute("DELETE FROM runtime WHERE key=?1", [key("a")])?;
+                db.execute(
+                    "INSERT INTO retired_keys(family,digest,retired_at) VALUES(?1,?2,1)",
+                    params![READ_NOTIFICATION, key_digest(READ_NOTIFICATION, &key("a"))],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(begin(&key("a")).is_err());
+        store.forget_read_notification("a", &key("a")).unwrap();
+        begin(&key("a")).unwrap();
+        assert!(begin(&key("b")).is_err());
+        store.forget_read_notification("a", &key("b")).unwrap();
+        begin(&key("b")).unwrap();
+    }
+    #[test]
     fn cancellation_and_submission_are_exclusive_and_logout_fences_claim() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(&temp.path().join("data")).unwrap();
@@ -262,9 +334,11 @@ mod tests {
         let (b, _) = store
             .create_send("a", "second", "filehelper", "hash", b"sealed", "2")
             .unwrap();
-        assert!(store.claim_send("a", &b.id).unwrap());
+        assert!(store.claim_send_with("a", &b.id, b"timed").unwrap());
+        assert_eq!(store.send_payload("a", &b.id).unwrap(), b"timed");
         assert_eq!(store.cancel_send("a", &b.id).unwrap().state, "submitting");
-        assert!(!store.claim_send("a", &b.id).unwrap());
+        assert!(!store.claim_send_with("a", &b.id, b"late").unwrap());
+        assert_eq!(store.send_payload("a", &b.id).unwrap(), b"timed");
         let (c, _) = store
             .create_send("a", "third", "filehelper", "hash", b"sealed", "3")
             .unwrap();

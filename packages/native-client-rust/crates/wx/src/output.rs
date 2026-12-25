@@ -1,5 +1,5 @@
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{json, Value};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use wechat_api::contracts::NativeMediaGroup;
 
@@ -54,16 +54,17 @@ impl Output {
     /// One message. A chat history's items print as a tree with their item IDs instead of as
     /// nested fields, and a Group Note's entries as a numbered list under its fields.
     pub(crate) fn message(self, value: &Value) -> Result<()> {
-        if let Some(text) = (!self.json).then(|| group_note_details(value)).flatten() {
+        if self.json {
+            return self.print(value);
+        }
+        let formatted = format_partial_quote_for_human(value);
+        let value = formatted.as_ref().unwrap_or(value);
+        if let Some(text) = group_note_details(value) {
             super::outcome::record(value);
             print!("{text}");
             return Ok(());
         }
-        let Some(tree) = value
-            .get("chatHistory")
-            .filter(|_| !self.json)
-            .and_then(chat_history_tree)
-        else {
+        let Some(tree) = value.get("chatHistory").and_then(chat_history_tree) else {
             return self.print(value);
         };
         super::outcome::record(value);
@@ -99,6 +100,96 @@ impl Output {
         }
         Ok(())
     }
+
+    pub(crate) fn tokens(self, value: &Value) -> Result<()> {
+        if self.json {
+            return self.print(value);
+        }
+        let Some(items) = value["items"].as_array() else {
+            return self.print(value);
+        };
+        super::outcome::record(value);
+        if items.is_empty() {
+            println!("No access keys found.");
+        } else {
+            let now = wechat_store::unix_seconds();
+            print_table(
+                [
+                    "Name",
+                    "Prefix",
+                    "Accounts",
+                    "Scopes",
+                    "Status",
+                    "Last used",
+                    "Expires",
+                    "ID",
+                ],
+                items.iter().map(|item| token_row(item, now)),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn format_unix_time(seconds: Option<i64>) -> String {
+    seconds
+        .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
+        .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn token_row(token: &Value, now: i64) -> [String; 8] {
+    let name = token["name"].as_str().unwrap_or("—");
+    let prefix = token["tokenPrefix"]
+        .as_str()
+        .map(|p| format!("{p}…"))
+        .unwrap_or_else(|| "—".into());
+    let accounts = token["accounts"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "—".into());
+    let scopes = token["scopes"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "—".into());
+    let expires_at = token["expiresAt"].as_i64();
+    let status = if token["revoked"].as_bool() == Some(true) {
+        "revoked"
+    } else if expires_at.is_some_and(|ts| ts <= now) {
+        "expired"
+    } else {
+        "active"
+    };
+    let last_used = token["lastUsedAt"]
+        .as_i64()
+        .map(|ts| format_unix_time(Some(ts)))
+        .unwrap_or_else(|| "never".into());
+    let expires = expires_at
+        .map(|ts| format_unix_time(Some(ts)))
+        .unwrap_or_else(|| "never".into());
+    let id = token["id"].as_str().unwrap_or("—");
+    [
+        shortened(name, 24),
+        one_line(&prefix),
+        shortened(&accounts, 20),
+        shortened(&scopes, 28),
+        status.into(),
+        last_used,
+        expires,
+        one_line(id),
+    ]
 }
 
 fn print_table<const N: usize>(headers: [&str; N], items: impl Iterator<Item = [String; N]>) {
@@ -147,7 +238,7 @@ fn message_row(message: &Value) -> [String; 4] {
     };
     let label = match kind {
         Some(3) => "[Photo]",
-        Some(34) => "[Voice message]",
+        Some(34) => &transcript_label(message),
         Some(43 | 62) => "[Video]",
         Some(47) => "[Sticker]",
         Some(wechat_core::app_subtypes::MESSAGE_TYPE) => app_message_label(message),
@@ -163,6 +254,10 @@ fn message_row(message: &Value) -> [String; 4] {
         Some(size) => format!("{body} ({})", format_size(size)),
         None => body,
     };
+    let body = match message["translation"]["text"].as_str() {
+        Some(text) if !text.is_empty() => translated_cell(&body, text),
+        _ => body,
+    };
     let id = message["id"]
         .as_str()
         .or_else(|| message["observationId"].as_str())
@@ -176,10 +271,50 @@ fn message_row(message: &Value) -> [String; 4] {
     };
     [
         shortened(sender, 18),
-        shortened(&body.split_whitespace().collect::<Vec<_>>().join(" "), 42),
+        shortened(&words(&body), MESSAGE_WIDTH),
         one_line(timestamp.as_deref().unwrap_or("—")),
         id,
     ]
+}
+
+/// Columns of a message row's text.
+const MESSAGE_WIDTH: usize = 42;
+
+/// `text` on one line, with single spaces.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A message's text and its translation. Each gets half the column, and what
+/// the other leaves free. Who translated it is left to `--json`.
+fn translated_cell(body: &str, translation: &str) -> String {
+    const ARROW: &str = " → ";
+    let (body, translation) = (words(body), words(translation));
+    let width = MESSAGE_WIDTH - ARROW.width();
+    let for_body = (width - width / 2).max(width.saturating_sub(translation.width()));
+    let body = shortened(&body, for_body);
+    let rest = shortened(&translation, width - body.width());
+    format!("{body}{ARROW}{rest}")
+}
+
+/// The name of the service that made a transcript or translation, for people to read.
+pub(crate) fn provider_name(provider: &Value) -> String {
+    match provider.as_str() {
+        Some("wechat") => "WeChat".into(),
+        Some(other) => one_line(other),
+        None => "Unknown provider".into(),
+    }
+}
+
+/// A voice note's label, with its transcript when it has one. The column is
+/// narrow, so who made the transcript is left to `wx messages transcribe` and
+/// `--json`.
+fn transcript_label(message: &Value) -> String {
+    let transcript = &message["transcript"];
+    match transcript["text"].as_str().filter(|text| !text.is_empty()) {
+        Some(text) => format!("[Voice] {text}"),
+        None => "[Voice message]".into(),
+    }
 }
 
 /// `label` with the size of the group of photos and videos the message was
@@ -348,6 +483,18 @@ fn format_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// The unread count, with a note when the chat was marked unread by hand.
+fn unread_cell(chat: &Value) -> String {
+    let count = chat["unreadCount"]
+        .as_i64()
+        .map_or_else(|| "—".into(), |count| count.to_string());
+    if chat["markedUnread"] == true {
+        format!("{count} (marked)")
+    } else {
+        count
+    }
+}
+
 fn chat_row(chat: &Value) -> [String; 5] {
     let id = chat["id"].as_str().or_else(|| chat["username"].as_str());
     let name = chat["displayName"]
@@ -368,9 +515,7 @@ fn chat_row(chat: &Value) -> [String; 5] {
         shortened(name.unwrap_or("—"), 28),
         one_line(id.unwrap_or("—")),
         one_line(kind.unwrap_or("—")),
-        chat["unreadCount"]
-            .as_i64()
-            .map_or_else(|| "—".into(), |count| count.to_string()),
+        unread_cell(chat),
         shortened(chat["lastMessage"]["text"].as_str().unwrap_or("—"), 40),
     ]
 }
@@ -391,6 +536,33 @@ fn shortened(text: &str, limit: usize) -> String {
     }
     preview.push('…');
     preview
+}
+
+/// Replace `quote.partial` with a compact human-readable `excerpt` field carrying `…`
+/// truncation markers while leaving JSON output untouched.
+fn format_partial_quote_for_human(value: &Value) -> Option<Value> {
+    let partial = value.get("quote")?.get("partial")?;
+    let text = partial.get("text")?.as_str()?;
+    let before = partial
+        .get("truncatedBefore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let after = partial
+        .get("truncatedAfter")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let excerpt = format!(
+        "{}{}{}",
+        if before { "…" } else { "" },
+        text,
+        if after { "…" } else { "" }
+    );
+    let mut cloned = value.clone();
+    if let Some(quote) = cloned.get_mut("quote").and_then(Value::as_object_mut) {
+        quote.remove("partial");
+        quote.insert("excerpt".into(), Value::String(excerpt));
+    }
+    Some(cloned)
 }
 
 fn padded(text: &str, width: usize) -> String {
@@ -426,6 +598,9 @@ fn render(result: &mut String, value: &Value, depth: usize, prefix: &str, labels
                 let field = if labels { label(key) } else { one_line(key) };
                 // Saved servers and profiles are maps keyed by the user's name.
                 let child_labels = key != "items" || !value.is_object();
+                // A favorite's star that isn't known is not "no star".
+                let unknown = labels && key == "starred" && value.is_null();
+                let value = if unknown { &json!("unknown") } else { value };
                 render(
                     result,
                     value,
@@ -498,6 +673,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_chat_list_notes_a_chat_marked_unread_by_hand() {
+        use serde_json::json;
+        let unread = |chat: Value| chat_row(&chat)[3].clone();
+        assert_eq!(
+            unread(json!({"unreadCount": 0, "markedUnread": true})),
+            "0 (marked)"
+        );
+        assert_eq!(
+            unread(json!({"unreadCount": 2, "markedUnread": false})),
+            "2"
+        );
+        assert_eq!(unread(json!({"unreadCount": null})), "—");
+    }
+
+    #[test]
     fn app_messages_without_text_print_their_subtype() {
         let body = |message: Value| message_row(&message)[1].clone();
         for (subtype, label) in [
@@ -538,6 +728,43 @@ mod tests {
         let recalled =
             serde_json::json!({"type":10000,"body":"[Message recalled]","mediaGroup":group});
         assert_eq!(body(recalled), "[Message recalled]");
+    }
+
+    #[test]
+    fn a_transcript_prints_after_a_short_label() {
+        let body = |transcript: Value| {
+            message_row(&serde_json::json!({"type":34,"body":null,"transcript":transcript}))[1]
+                .clone()
+        };
+        assert_eq!(body(Value::Null), "[Voice message]");
+        let said = "See you at the station at eight";
+        let done = serde_json::json!({"provider":"wechat","status":"done","text":said});
+        assert_eq!(body(done), format!("[Voice] {said}"));
+        let failed = serde_json::json!({"provider":"wechat","status":"failed","text":""});
+        assert_eq!(body(failed), "[Voice message]");
+    }
+
+    #[test]
+    fn a_translation_prints_after_the_text_and_both_stay_visible() {
+        let cell = |body: &str, text: &str| {
+            message_row(&serde_json::json!({"type":1,"body":body,
+                "translation":{"provider":"wechat","text":text,"to":"zh_CN"}}))[1]
+                .clone()
+        };
+        assert_eq!(cell("Hi", "你好"), "Hi → 你好");
+        let long = "Could you send me the minutes of yesterday's meeting?";
+        assert_eq!(
+            cell(long, "能把昨天的会议记录发给我吗？"),
+            "Could you send me t… → 能把昨天的会议记录…"
+        );
+        assert_eq!(
+            cell(long, "会议"),
+            "Could you send me the minutes of y… → 会议"
+        );
+        assert_eq!(
+            cell("会议", long),
+            "会议 → Could you send me the minutes of y…"
+        );
     }
 
     #[test]
@@ -599,5 +826,54 @@ mod tests {
         // A kind this build does not know falls back to the generic printout.
         let newer = serde_json::json!({"truncated":false,"items":[{"id":"0","kind":"hologram"}]});
         assert!(chat_history_tree(&newer).is_none());
+    }
+
+    #[test]
+    fn a_star_that_is_not_known_prints_as_unknown() {
+        let list = json!({"items": [
+            {"id": 1, "starred": null, "title": null},
+            {"id": 2, "starred": false},
+            {"id": 3, "starred": true},
+        ]});
+        let text = details(&list);
+        assert_eq!(text.matches("Starred: unknown\n").count(), 1);
+        assert_eq!(text.matches("Starred: No\n").count(), 1);
+        assert_eq!(text.matches("Starred: Yes\n").count(), 1);
+        assert!(text.contains("Title: —\n"));
+    }
+
+    #[test]
+    fn partial_quote_details_format_excerpt_with_ellipsis_markers() {
+        let mid = serde_json::json!({
+            "id": "m2",
+            "body": "Works for me",
+            "quote": {
+                "serverId": "101",
+                "partial": {
+                    "text": "Tuesday at 5pm",
+                    "truncatedBefore": true,
+                    "truncatedAfter": true
+                }
+            }
+        });
+        let formatted = format_partial_quote_for_human(&mid).unwrap();
+        let text = details(&formatted);
+        assert!(text.contains("Excerpt: …Tuesday at 5pm…\n"), "{text}");
+        assert!(!text.contains("Partial:"), "{text}");
+
+        let prefix = serde_json::json!({
+            "quote": {
+                "partial": {
+                    "text": "Hello",
+                    "truncatedBefore": false,
+                    "truncatedAfter": true
+                }
+            }
+        });
+        let prefix_text = details(&format_partial_quote_for_human(&prefix).unwrap());
+        assert!(prefix_text.contains("Excerpt: Hello…\n"), "{prefix_text}");
+
+        let whole = serde_json::json!({"id": "m1", "quote": {"serverId": "101"}});
+        assert!(format_partial_quote_for_human(&whole).is_none());
     }
 }

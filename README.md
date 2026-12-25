@@ -70,7 +70,7 @@ Follow [OpenClaw setup](https://thisnick.github.io/agent-wechat/start/openclaw/)
 
 | Area | Capabilities |
 | --- | --- |
-| **Messages & rich content** | DMs and groups; text, quotes, `@mentions`, link/music cards, contact cards, locations, Group Notes (`接龙`), pats (`拍一拍`), recalls, Official Account articles as Markdown, WeCom media, and forwarding (1–100 messages or chat histories). |
+| **Messages & rich content** | DMs and groups; text, quotes, `@mentions`, link/music cards, contact cards, locations, Group Notes (`接龙`), pats (`拍一拍`), recalls, Official Account articles as Markdown, Mini Program lookup and package download, WeCom media, and forwarding (1–100 messages or chat histories). |
 | **Media & Channels** | Compressed or original-resolution images (including tall screenshots) and videos; files; native SILK voice notes (>60 s playback); inline HTTP Range video & WeChat Channels streaming; automatic download cache. |
 | **Voice & video calls** | 1:1 and group voice & video calls in the desktop app (preview, PiP, split chat) and `wx calls`; headless synthetic/file call sessions via `wx calls session` and Calls WebSocket; voice calls in OpenClaw. |
 | **Moments & Favorites** | Browse feeds & albums, post with privacy controls, like/comment/reply, and download media; create/edit rich Favorites notes (up to 200 MiB attachments), manage tags, and export media. |
@@ -129,4 +129,11 @@ Using Agent WeChat? [Share what you're building](https://github.com/thisnick/age
 
 ## License
 
-MIT License ([LICENSE](LICENSE)). Third-party notices are in [THIRD_PARTY_NOTICES.txt](packages/cli/THIRD_PARTY_NOTICES.txt) and [OFL.txt](docs/demo/video/fonts/OFL.txt).
+Agent WeChat is released under the [MIT License](LICENSE). You can use, change, share and sell it, including in commercial products, as long as you keep the copyright and license notice. It comes with no warranty, and the authors aren't liable for problems that come from using it.
+
+The license covers this code, not WeChat itself:
+
+- Agent WeChat is an independent project. It isn't made or endorsed by Tencent.
+- WeChat's own terms still apply to your account, and WeChat may restrict accounts that use unofficial clients.
+
+Third-party notices are in [THIRD_PARTY_NOTICES.txt](packages/cli/THIRD_PARTY_NOTICES.txt) and [OFL.txt](docs/demo/video/fonts/OFL.txt).

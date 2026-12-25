@@ -394,6 +394,50 @@ fn a_post_must_name_this_account_and_a_contacts_post_cannot_be_deleted() {
 }
 
 #[test]
+fn own_posts_are_pinned_and_listed_first_in_the_album_reply() {
+    let scratch = wechat_platform::private_tempdir("simulator-moments-pins-").unwrap();
+    let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
+    let session = login(&engine, "personal");
+    let first = published(&engine, &session, "client-1", "first").id;
+    let second = published(&engine, &session, "client-2", "second").id;
+    let theirs = publish(&engine, Some("sim_mei"), false);
+    let pin = |id: u64, pinned: bool| {
+        m::decode_pin(&rpc(&engine, &session, MomentsRpc::Pin { id, pinned })).unwrap();
+    };
+    let pinned = || {
+        let request = MomentsRpc::PinnedPosts {
+            username: "sim_personal".into(),
+        };
+        let page = m::decode_pinned(&rpc(&engine, &session, request)).unwrap();
+        assert_eq!((page.continue_id, page.next), (0, 0));
+        assert!(page.objects.iter().all(|post| post.is_top == 1));
+        page.objects.iter().map(|post| post.id).collect::<Vec<_>>()
+    };
+    assert!(pinned().is_empty());
+    for id in [first, second, second] {
+        pin(id, true);
+    }
+    assert_eq!(pinned(), [second, first]);
+    let request = MomentsRpc::Album {
+        username: "sim_personal".into(),
+        max_id: 0,
+    };
+    let own = m::decode_user_page_pinned(&rpc(&engine, &session, request)).unwrap();
+    assert_eq!((own.objects.len(), own.next), (2, 0));
+    pin(second, false);
+    assert_eq!(pinned(), [first]);
+    let request = Request::Moments {
+        session: session.clone(),
+        request: MomentsRpc::Pin {
+            id: theirs,
+            pinned: true,
+        },
+    };
+    let error = engine.request(request).unwrap_err();
+    assert_eq!(error.to_string(), "invalid_moment_pin");
+}
+
+#[test]
 fn rich_seeded_posts_and_synthetic_media_round_trip() {
     let scratch = wechat_platform::private_tempdir("simulator-moments-rich-").unwrap();
     let engine = Engine::open(&scratch.path().join("remote.sqlite")).unwrap();
@@ -1150,5 +1194,278 @@ async fn simulator_channels_video_and_live_posts_round_trip_through_hub() {
 
     // No unknown files written into official `cache/Sns/`.
     assert!(!hub.location.root().join("cache").exists());
+    hub.core.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moments_feed_status_and_remote_timeline_read_sync_through_http_and_simulator() {
+    let hub = setup_e2e_hub().await;
+    // Seed SnsTopItem_1 via profile sync write (mirroring a received CmdId 45).
+    let options = wechat_profile::WriteOptions {
+        exclusive_ownership_confirmed: true,
+        allow_plaintext: false,
+        durable_intent_id: "sim-moment-feed-seed".into(),
+    };
+    wechat_profile::apply_moments_sync(
+        &hub.location,
+        &hub.keys,
+        &[wechat_profile::MomentSyncWrite::TopItem {
+            tid: 9_000_000_000_000_000_101,
+            username: "sim_mei".into(),
+            create_time: 1_700_000_500,
+        }],
+        &options,
+    )
+    .unwrap();
+
+    // GET /moments/status reports unread feed indicator.
+    let status: Value = hub
+        .client
+        .get(format!("{}/moments/status", hub.base))
+        .bearer_auth(hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["feed"]["hasUnread"], true);
+    assert_eq!(status["feed"]["latestMomentId"], "9000000000000000101");
+    assert_eq!(status["feed"]["author"], "sim_mei");
+
+    // Delayed older remote MomentsTimelineStatus (opcode 9) must NOT clear newer post.
+    hub.engine
+        .control(Control::MomentFeedRead {
+            account: "personal".into(),
+            up_to: Some(1_700_000_400),
+            notify: false,
+        })
+        .unwrap();
+    hub.sync().await;
+    let status_after_older: Value = hub
+        .client
+        .get(format!("{}/moments/status", hub.base))
+        .bearer_auth(hub.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after_older["feed"]["hasUnread"], true);
+    assert_eq!(status_after_older["feed"]["lastReadAt"], 1_700_000_400);
+
+    // Remote MomentsTimelineStatus covering the post clears SnsTopItem_1 and emits moment_feed.read.
+    hub.engine
+        .control(Control::MomentFeedRead {
+            account: "personal".into(),
+            up_to: Some(1_700_000_500),
+            notify: false,
+        })
+        .unwrap();
+    hub.sync().await;
+    let status_after_clear: Value = hub
+        .client
+        .get(format!("{}/moments/status", hub.base))
+        .bearer_auth(hub.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_after_clear["feed"]["hasUnread"], false);
+    assert_eq!(status_after_clear["feed"]["lastReadAt"], 1_700_000_500);
+
+    let events: Value = hub
+        .client
+        .get(format!("{}/events", hub.base))
+        .bearer_auth(hub.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let feed_read_events: Vec<&Value> = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "moment_feed.read")
+        .collect();
+    assert_eq!(feed_read_events.len(), 2);
+    assert_eq!(feed_read_events[0]["data"]["origin"], "remote");
+    assert_eq!(feed_read_events[0]["data"]["upTo"], 1_700_000_400);
+    assert_eq!(feed_read_events[0]["data"]["cleared"], false);
+    assert_eq!(feed_read_events[1]["data"]["origin"], "remote");
+    assert_eq!(feed_read_events[1]["data"]["upTo"], 1_700_000_500);
+    assert_eq!(feed_read_events[1]["data"]["cleared"], true);
+    hub.core.shutdown();
+}
+
+impl E2eHub {
+    async fn events_items(&self) -> Vec<Value> {
+        let body: Value = self
+            .client
+            .get(format!("{}/events", self.base))
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["items"].as_array().unwrap().clone()
+    }
+
+    async fn moments_status_json(&self) -> Value {
+        self.client
+            .get(format!("{}/moments/status", self.base))
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn settle_operation(&self, id: &str) -> wechat_store::Operation {
+        let deadline = std::time::Instant::now() + crate::test_hub::SETTLE_TIMEOUT;
+        loop {
+            let status: wechat_store::Operation = self
+                .client
+                .get(format!("{}/account-operations/{id}", self.base))
+                .bearer_auth(self.token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status.state == "succeeded" {
+                return status;
+            }
+            assert_ne!(status.state, "failed", "operation {id} failed: {status:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "operation {id} timed out"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moment_published_emits_for_local_and_remote_self_posts_while_feed_stays_friend_only() {
+    let hub = setup_e2e_hub().await;
+
+    // 1. Local publish through HTTP POST /moments.
+    let posted_op: Value = hub
+        .client
+        .post(format!("{}/moments", hub.base))
+        .bearer_auth(hub.token)
+        .header("Idempotency-Key", "sim-local-publish-1")
+        .json(&json!({
+            "content": { "kind": "text", "text": "Published locally" },
+            "visibility": { "kind": "everyone" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op_id = posted_op["id"].as_str().unwrap().to_owned();
+    let settled = hub.settle_operation(&op_id).await;
+    let local_moment_id = settled.result["momentId"].as_str().unwrap().to_owned();
+
+    let items = hub.events_items().await;
+    let published: Vec<&Value> = items
+        .iter()
+        .filter(|e| e["kind"] == "moment.published")
+        .collect();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0]["data"]["momentId"], local_moment_id);
+    assert_eq!(published[0]["data"]["author"], "sim_personal");
+    assert_eq!(published[0]["data"]["origin"], "local");
+    assert_eq!(published[0]["data"]["operationId"], op_id);
+    assert!(items.iter().all(|e| e["kind"] != "moment_feed.updated"));
+    assert!(hub.moments_status_json().await["feed"].is_null());
+
+    // 2. Remote self-post, cover update (contentStyle 7), and friend post via CmdId 45.
+    let seed = |author: Option<&str>, text: &str, style: Option<u32>, notify: bool| {
+        hub.engine
+            .control(Control::MomentPost {
+                account: "personal".into(),
+                author: author.map(str::to_owned),
+                text: text.into(),
+                notify,
+                location: None,
+                media: Vec::new(),
+                share: None,
+                content_style: style,
+            })
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let remote_self_id = seed(None, "Published on phone", None, false);
+    let _cover_id = seed(None, "", Some(7), false);
+    let friend_id = seed(Some("sim_mei"), "Friend post", None, true);
+
+    let deadline = std::time::Instant::now() + crate::test_hub::SETTLE_TIMEOUT;
+    let items = loop {
+        let items = hub.events_items().await;
+        if items.iter().any(|e| e["kind"] == "moment_feed.updated")
+            && !hub.store.has_pending_moments_sync("personal").unwrap()
+        {
+            // Re-read after observing the staged reply finished so events
+            // emitted after `moment_feed.updated` in the same reply are included.
+            break hub.events_items().await;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "moments sync timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+
+    let published: Vec<&Value> = items
+        .iter()
+        .filter(|e| e["kind"] == "moment.published")
+        .collect();
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[1]["data"]["momentId"], remote_self_id);
+    assert_eq!(published[1]["data"]["author"], "sim_personal");
+    assert_eq!(published[1]["data"]["origin"], "remote");
+    assert!(!published[1]["data"]
+        .as_object()
+        .unwrap()
+        .contains_key("operationId"));
+
+    let feed_updated: Vec<&Value> = items
+        .iter()
+        .filter(|e| e["kind"] == "moment_feed.updated")
+        .collect();
+    assert_eq!(feed_updated.len(), 1);
+    assert_eq!(feed_updated[0]["data"]["latestMomentId"], friend_id);
+    assert_eq!(feed_updated[0]["data"]["author"], "sim_mei");
+
+    let status_after = hub.moments_status_json().await;
+    assert_eq!(status_after["feed"]["hasUnread"], true);
+    assert_eq!(status_after["feed"]["latestMomentId"], friend_id);
+    assert_eq!(status_after["feed"]["author"], "sim_mei");
     hub.core.shutdown();
 }

@@ -5,6 +5,7 @@ mod calls;
 #[cfg(test)]
 mod calls_interface_tests;
 mod contact_labels;
+mod contact_remark_image;
 mod contact_requests;
 mod contacts;
 pub mod contracts;
@@ -22,11 +23,17 @@ mod http_interface_tests;
 mod http_route_table;
 #[cfg(test)]
 mod http_route_types;
+#[cfg(test)]
+mod logout_local_tests;
 mod media;
 mod media_tickets;
+mod message_reminders;
+mod message_translations;
+mod mini_programs;
 mod moments;
 mod own_profile;
 mod read_state;
+mod recalls;
 mod red_packets;
 mod routing;
 #[cfg(test)]
@@ -35,8 +42,10 @@ mod send_route;
 mod stickers;
 #[cfg(test)]
 mod test_accounts;
+pub(crate) mod tokens;
 mod transfers;
 mod typing;
+mod voice_transcripts;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
@@ -119,6 +128,7 @@ struct App {
     token_hash: [u8; 32],
     call_tickets: calls::CallSocketTickets,
     media_tickets: media_tickets::MediaStreamTickets,
+    token_last_used: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
 }
 #[derive(Clone)]
 struct Claims {
@@ -223,19 +233,21 @@ async fn authorize(State(app): State<App>, mut request: Request, next: Next) -> 
             Some(Claims { grant: None })
         } else {
             let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-            app.core
-                .store
-                .access_tokens()
-                .ok()
-                .and_then(|tokens| {
+            let store = app.core.store.clone();
+            tokio::task::spawn_blocking(move || {
+                store.access_tokens().ok().and_then(|tokens| {
+                    let now = wechat_store::unix_seconds();
                     tokens.into_iter().find(|t| {
                         !t.revoked
-                            && t.expires_at
-                                .is_none_or(|e| e > wechat_store::unix_seconds())
+                            && t.expires_at.is_none_or(|e| e > now)
                             && bool::from(t.digest.as_bytes().ct_eq(hash.as_bytes()))
                     })
                 })
-                .map(|grant| Claims { grant: Some(grant) })
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(|grant| Claims { grant: Some(grant) })
         }
     } else if request.headers().get("authorization").is_none() {
         parse_call_socket_ticket_route(request.method(), request.uri())
@@ -261,6 +273,9 @@ async fn authorize(State(app): State<App>, mut request: Request, next: Next) -> 
     let Some(claims) = claims else {
         return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
+    if let Some(grant) = &claims.grant {
+        tokens::record_last_used_if_due(&app, grant).await;
+    }
     request.extensions_mut().insert(claims);
     if let Some(rest) = request.uri().path().strip_prefix("/v1/accounts/") {
         let (name, tail) = rest
@@ -339,9 +354,15 @@ async fn status(State(app): State<App>, Extension(c): Extension<Claims>) -> ApiR
             "scoped-tokens",
         ];
     }
-    checked::<contracts::NativeStatus>(
-        json!({"serverId":app.core.store.server_id,"dataDir":app.core.store.root,"pid":std::process::id(),"ownershipGeneration":app.core.ownership_generation,"version":identity,"state":"ready"}),
-    )
+    checked::<contracts::NativeStatus>(json!({
+        "serverId": app.core.store.server_id,
+        "dataDir": app.core.store.root,
+        "pid": std::process::id(),
+        "ownershipGeneration": app.core.ownership_generation,
+        "version": identity,
+        "state": "ready",
+        "auth": tokens::auth_context(&c),
+    }))
 }
 async fn accounts(
     State(app): State<App>,
@@ -548,11 +569,20 @@ async fn local_logout(
     Path(a): Path<String>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "login")?;
-    app.core.logout_local(&a)?;
-    app.media_tickets.clear_account(&a);
-    Ok(Json(
-        json!({"state":"logged_out","serverRevocation":"not_requested"}),
-    ))
+    // Shorter than the clients' request limits, of which the SDK's 30 s is the
+    // shortest.
+    let wait = std::time::Duration::from_secs(20);
+    let tickets = app.media_tickets.clone();
+    let signed_out = {
+        let account = a.clone();
+        move || tickets.clear_account(&account)
+    };
+    let finished = app.core.logout_local_and_wait(&a, wait, signed_out).await?;
+    let mut reply = json!({"state":"logged_out","serverRevocation":"not_requested"});
+    if !finished {
+        reply["workStillRunning"] = json!(true);
+    }
+    Ok(Json(reply))
 }
 async fn sync(
     State(app): State<App>,
@@ -871,58 +901,6 @@ async fn ack(
         json!({"cursor":input.cursor,"messageReadStateChanged":false}),
     ))
 }
-/// Request to issue an API token.
-#[derive(Deserialize, ts_rs::TS, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct TokenRequest {
-    /// A label for the token.
-    name: String,
-    /// Account IDs the token can use, or `*` for every account.
-    accounts: Vec<String>,
-    /// Scopes the token grants: `read`, `send`, `media`, `login`, `calls`, `admin` and so on.
-    scopes: Vec<String>,
-    /// Unix time in seconds when the token stops working. Omit it for no expiry.
-    #[ts(optional, type = "number")]
-    expires_at: Option<i64>,
-}
-async fn issue_token(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Json(input): Json<TokenRequest>,
-) -> ApiResult<Json<Value>> {
-    if c.grant.is_some() {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_token_required"));
-    }
-    use rand::RngCore;
-    let mut bytes = [0; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let grant = app.core.store.issue_token(
-        &input.name,
-        &hash,
-        &input.accounts,
-        &input.scopes,
-        input.expires_at,
-    )?;
-    Ok(Json(json!({"token":token,"grant":grant})))
-}
-async fn tokens(State(app): State<App>, Extension(c): Extension<Claims>) -> ApiResult<Json<Value>> {
-    if c.grant.is_some() {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_token_required"));
-    }
-    Ok(Json(json!({"items":app.core.store.access_tokens()?})))
-}
-async fn revoke_token(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    if c.grant.is_some() {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_token_required"));
-    }
-    Ok(Json(json!({"revoked":app.core.store.revoke_token(&id)?})))
-}
 fn call_routes() -> Router<App> {
     calls::routes()
 }
@@ -932,13 +910,13 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         token_hash: Sha256::digest(token.as_bytes()).into(),
         call_tickets: calls::CallSocketTickets::default(),
         media_tickets: media_tickets::MediaStreamTickets::default(),
+        token_last_used: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
     let routes = Router::new()
         .api_route("/health", get(|| async { Json(json!({"status":"ok"})) }))
         .api_route("/v1/status", get(status))
         .api_route("/v1/daemon/shutdown", post(shutdown_daemon))
-        .api_route("/v1/tokens", get(tokens).post(issue_token))
-        .api_route("/v1/tokens/{id}", axum::routing::delete(revoke_token))
+        .merge(tokens::routes())
         .api_route("/v1/accounts", get(accounts).post(create_account))
         .api_route("/v1/profiles/official", post(prepare_official_profile))
         .api_route(
@@ -974,27 +952,30 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         )
         .api_route("/v1/accounts/{a}/sends", post(send_route::send))
         .api_route("/v1/accounts/{a}/sends/{id}", get(send_status))
-        .api_route(
-            "/v1/accounts/{a}/threads/{thread}/read-state",
-            post(read_state::mark_read),
-        )
         .api_route("/v1/accounts/{a}/events", get(events))
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
         .api_route("/v1/accounts/{a}/consumers/{consumer}/ack", post(ack))
         .layer(DefaultBodyLimit::max(128 * 1024))
+        .merge(read_state::routes())
         .merge(media::routes())
         .merge(media_tickets::routes())
         .merge(stickers::routes())
         .merge(favorites::routes())
         .merge(actions::routes())
+        .merge(recalls::routes())
         .merge(transfers::routes())
         .merge(red_packets::routes())
+        .merge(message_reminders::routes())
+        .merge(message_translations::routes())
+        .merge(voice_transcripts::routes())
         .merge(forwards::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())
         .merge(moments::routes())
+        .merge(contact_remark_image::routes())
         .merge(own_profile::routes())
         .merge(article::routes())
+        .merge(mini_programs::routes())
         .merge(contact_labels::routes())
         .merge(typing::routes())
         .merge(call_routes())
@@ -1123,7 +1104,7 @@ mod tests {
         );
         assert!(core.stopping.load(std::sync::atomic::Ordering::SeqCst));
     }
-    const OWNER: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const OWNER: &str = "0123456789abcdef0123456789abcdef";
     #[test]
     fn attachment_discovery_errors_keep_exact_media_codes() {
         for code in [
@@ -1148,7 +1129,7 @@ mod tests {
         ));
         assert_eq!(error.code, "unsupported_profile");
     }
-    fn setup() -> (tempfile::TempDir, Arc<Core>, Router) {
+    pub(crate) fn setup() -> (tempfile::TempDir, Arc<Core>, Router) {
         let t = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&t.path().join("data")).unwrap());
         store.create_account("one").unwrap();
@@ -2310,8 +2291,25 @@ mod tests {
             serde_json::from_slice(&repeated.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(first["id"], repeated["id"]);
+        // Deprecated computerName is ignored for both execution and idempotency matching.
+        for ignored in [
+            json!(null),
+            json!("agent-wechat"),
+            json!("other-name"),
+            json!(""),
+            json!("bad\nname"),
+        ] {
+            let mut same = body.clone();
+            same["computerName"] = ignored;
+            let response = app.clone().oneshot(request(&same)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let same_op: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(first["id"], same_op["id"]);
+        }
         let mut different = body;
-        different["computerName"] = json!("other-name");
+        different["timeoutSeconds"] = json!(60);
         assert_eq!(
             app.oneshot(request(&different)).await.unwrap().status(),
             StatusCode::CONFLICT
@@ -2535,7 +2533,7 @@ mod tests {
             completed["result"]["preview"]["sha256"].as_str().unwrap()
         );
     }
-    async fn call(
+    pub(crate) async fn call(
         app: Router,
         method: &str,
         path: &str,

@@ -70,8 +70,10 @@ and other unsupported built-in chats cannot be pinned.
 The hub access key stays in memory. IndexedDB retains recent history, contacts,
 verified media bytes, avatars, drafts and pending-operation receipts. Each record
 is scoped to the hub address, its persistent server ID and the account. IDs and
-cursors stay strings, including 64-bit server IDs. Pending sends are checked by
-receipt after a reload and are never automatically resent. Small preferences,
+cursors stay strings, including 64-bit server IDs. A change to a
+draft or receipt is also noted in the tab's `sessionStorage` until IndexedDB has
+it, so that a reload keeps it. Pending sends are checked by receipt after a
+reload and are never automatically resent. Small preferences,
 the last account, conversation and scroll anchor use local storage.
 
 Returning to a valid web session opens the last signed-in account and conversation
@@ -179,7 +181,7 @@ when connecting this preview to an explicitly selected native daemon.
 ## Attachments and stickers
 
 Focusing or clicking the message composer clears the selected thread’s unread count
-against its displayed read-state version. Concurrent focus and reply actions share
+(or its unread mark) against its displayed read-state version. Concurrent focus and reply actions share
 one request, and a conflict never clears a newer arrival automatically.
 
 Replies show the sender and embedded excerpt from `message.quote` above the comment.

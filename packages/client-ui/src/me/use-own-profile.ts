@@ -27,61 +27,43 @@ export type OwnProfileHandle = {
 
 /**
  * Shared own-profile state hook used by both Me Hub and the My Moments self album.
- * Loads personal profile metadata, manages the live Moments cover object URL,
- * and propagates avatar/profile updates across views and the AvatarCache.
+ * Loads personal profile metadata, serves the Moments cover through `connection.ownCover`
+ * (cached in memory and `BrowserCache` IndexedDB across views and reloads), and
+ * propagates avatar/profile updates across views and `AvatarCache`.
  */
 export function useOwnProfile(connection: Connection, accountId: string | null, ownUsername?: string | null): OwnProfileHandle {
-  const [profile, setProfile] = useState<OwnProfileView | null>(null);
-  const [coverUrl, setCoverUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(Boolean(accountId));
+  const ownCover = connection.ownCover;
+  const [profile, setProfile] = useState<OwnProfileView | null>(() => (accountId ? ownCover.peekProfile(accountId) : null));
+  const [coverUrl, setCoverUrl] = useState<string | null>(() => (accountId ? ownCover.peek(accountId) : null));
+  const [loading, setLoading] = useState(() => Boolean(accountId && !ownCover.peekProfile(accountId)));
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
   const activeAccountRef = useRef<string | null>(accountId);
   activeAccountRef.current = accountId;
-  const coverUrlRef = useRef<string | null>(null);
-  const coverRevRef = useRef<string | null>(null);
-  const coverAbortRef = useRef<AbortController | null>(null);
   const profileAbortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
+  const refreshingRef = useRef(false);
+  const profileRef = useRef<OwnProfileView | null>(null);
+  profileRef.current = profile;
   const selfListenerRef = useRef<ProfileListener | null>(null);
+  const ownUsernameRef = useRef<string | null>(null);
+  ownUsernameRef.current = ownUsername || profile?.username || null;
 
-  const revokeCover = useCallback(() => {
-    if (coverUrlRef.current) {
-      URL.revokeObjectURL(coverUrlRef.current);
-      coverUrlRef.current = null;
-    }
-    coverRevRef.current = null;
-    if (mountedRef.current) setCoverUrl(null);
-  }, []);
-
-  const loadCover = useCallback(
+  const syncCover = useCallback(
     async (targetAccount: string, nextProfile: OwnProfileView) => {
       if (!mountedRef.current || activeAccountRef.current !== targetAccount) return;
       if (!nextProfile.cover.available) {
-        coverAbortRef.current?.abort();
-        revokeCover();
+        ownCover.remove(targetAccount);
+        if (mountedRef.current && activeAccountRef.current === targetAccount) setCoverUrl(null);
         return;
       }
-      const rev = nextProfile.cover.revision ?? "present";
-      if (coverRevRef.current === rev && coverUrlRef.current) return;
-      coverAbortRef.current?.abort();
-      const controller = new AbortController();
-      coverAbortRef.current = controller;
-      try {
-        const reply = await connection.session.client.ownCover(targetAccount, controller.signal);
-        if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== targetAccount) return;
-        const nextUrl = URL.createObjectURL(new Blob([new Uint8Array(reply.bytes)], { type: reply.contentType }));
-        if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
-        coverUrlRef.current = nextUrl;
-        coverRevRef.current = rev;
-        setCoverUrl(nextUrl);
-      } catch {
-        // Cover is decorative; keep the gradient fallback when unavailable or aborted.
-      }
+      const url = await ownCover.load(targetAccount, nextProfile.cover.revision ?? null);
+      if (!mountedRef.current || activeAccountRef.current !== targetAccount) return;
+      if (url) setCoverUrl(url);
     },
-    [connection.session.client, revokeCover],
+    [ownCover],
   );
 
   const loadProfile = useCallback(
@@ -92,8 +74,12 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       const controller = new AbortController();
       profileAbortRef.current = controller;
       const reqId = ++requestIdRef.current;
-      if (forceRefresh) setRefreshing(true);
-      else setLoading((prev) => prev || profile === null);
+      if (forceRefresh) {
+        refreshingRef.current = true;
+        setRefreshing(true);
+      } else {
+        setLoading((prev) => prev || profileRef.current === null);
+      }
       setError("");
       try {
         const next = await connection.session.client.ownProfile(targetAccount, {
@@ -101,34 +87,45 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
           signal: controller.signal,
         });
         if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== targetAccount || reqId !== requestIdRef.current) return;
+        ownCover.rememberProfile(targetAccount, next);
         setProfile(next);
         broadcastOwnProfile(targetAccount, next, selfListenerRef.current);
-        void loadCover(targetAccount, next);
+        void syncCover(targetAccount, next);
       } catch (cause) {
         if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== targetAccount || reqId !== requestIdRef.current) return;
         setError(readableProfileError(cause));
       } finally {
         if (mountedRef.current && activeAccountRef.current === targetAccount && reqId === requestIdRef.current) {
+          refreshingRef.current = false;
           setLoading(false);
           setRefreshing(false);
         }
       }
     },
-    [connection.session.client, loadCover, profile],
+    [connection.session.client, ownCover, syncCover],
   );
 
   useEffect(() => {
     mountedRef.current = true;
     profileAbortRef.current?.abort();
-    coverAbortRef.current?.abort();
-    revokeCover();
-    setProfile(null);
+    refreshingRef.current = false;
+    setRefreshing(false);
     setError("");
     if (!accountId) {
+      setProfile(null);
+      setCoverUrl(null);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    const cachedProfile = ownCover.peekProfile(accountId);
+    const cachedCover = ownCover.peek(accountId);
+    setProfile(cachedProfile);
+    setCoverUrl(cachedCover);
+    setLoading(cachedProfile === null);
+    const offCover = ownCover.subscribe(accountId, () => {
+      if (!mountedRef.current || activeAccountRef.current !== accountId) return;
+      setCoverUrl(ownCover.peek(accountId));
+    });
     const controller = new AbortController();
     profileAbortRef.current = controller;
     const reqId = ++requestIdRef.current;
@@ -136,8 +133,9 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       .ownProfile(accountId, { signal: controller.signal })
       .then((next) => {
         if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== accountId || reqId !== requestIdRef.current) return;
+        ownCover.rememberProfile(accountId, next);
         setProfile(next);
-        void loadCover(accountId, next);
+        void syncCover(accountId, next);
       })
       .catch((cause) => {
         if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== accountId || reqId !== requestIdRef.current) return;
@@ -149,16 +147,17 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
         }
       });
     return () => {
+      offCover();
       controller.abort();
-      coverAbortRef.current?.abort();
     };
-  }, [accountId, connection.session.client, loadCover, revokeCover]);
+  }, [accountId, connection.session.client, ownCover, syncCover]);
 
   useEffect(() => {
     const onExternalUpdate: ProfileListener = (changedAccount, next) => {
       if (!mountedRef.current || !accountId || changedAccount !== accountId) return;
+      ownCover.rememberProfile(accountId, next);
       setProfile(next);
-      void loadCover(accountId, next);
+      void syncCover(accountId, next);
     };
     selfListenerRef.current = onExternalUpdate;
     listeners.add(onExternalUpdate);
@@ -166,18 +165,65 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       listeners.delete(onExternalUpdate);
       if (selfListenerRef.current === onExternalUpdate) selfListenerRef.current = null;
     };
-  }, [accountId, loadCover]);
+  }, [accountId, ownCover, syncCover]);
+
+  useEffect(() => {
+    if (!accountId) return;
+    const reloadFromLocal = () => {
+      if (!mountedRef.current || activeAccountRef.current !== accountId || refreshingRef.current) return;
+      profileAbortRef.current?.abort();
+      const controller = new AbortController();
+      profileAbortRef.current = controller;
+      const reqId = ++requestIdRef.current;
+      void connection.session.client
+        .ownProfile(accountId, { signal: controller.signal })
+        .then((next) => {
+          if (controller.signal.aborted || !mountedRef.current || activeAccountRef.current !== accountId || reqId !== requestIdRef.current) return;
+          setError("");
+          ownCover.rememberProfile(accountId, next);
+          setProfile(next);
+          broadcastOwnProfile(accountId, next, selfListenerRef.current);
+          void syncCover(accountId, next);
+        })
+        .catch((cause) => {
+          if (
+            !controller.signal.aborted &&
+            mountedRef.current &&
+            activeAccountRef.current === accountId &&
+            reqId === requestIdRef.current &&
+            profileRef.current === null
+          ) {
+            setError(readableProfileError(cause));
+          }
+        })
+        .finally(() => {
+          if (mountedRef.current && activeAccountRef.current === accountId && reqId === requestIdRef.current) {
+            refreshingRef.current = false;
+            setLoading(false);
+            setRefreshing(false);
+          }
+        });
+    };
+    const offEvent = connection.session.onEvent((event, eventAccount) => {
+      if (eventAccount !== accountId) return;
+      if (event.kind !== "contact.updated" || event.data.source !== "remote_sync") return;
+      const targetOwn = ownUsernameRef.current;
+      if (targetOwn && event.data.contactId === targetOwn) reloadFromLocal();
+    });
+    const offGap = connection.session.onEventGap((gapAccount) => {
+      if (gapAccount === accountId) reloadFromLocal();
+    });
+    return () => {
+      offEvent();
+      offGap();
+    };
+  }, [accountId, connection.session, ownCover, syncCover]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       profileAbortRef.current?.abort();
-      coverAbortRef.current?.abort();
-      if (coverUrlRef.current) {
-        URL.revokeObjectURL(coverUrlRef.current);
-        coverUrlRef.current = null;
-      }
     };
   }, []);
 
@@ -193,6 +239,7 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       setError("");
       try {
         const updated = await connection.session.client.updateOwnProfile(targetAccount, patch);
+        ownCover.rememberProfile(targetAccount, updated);
         if (mountedRef.current && activeAccountRef.current === targetAccount) setProfile(updated);
         broadcastOwnProfile(targetAccount, updated, selfListenerRef.current);
         void connection.session.refresh().catch(() => {});
@@ -204,7 +251,7 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
         if (mountedRef.current && activeAccountRef.current === targetAccount) setSaving(false);
       }
     },
-    [accountId, connection.session],
+    [accountId, connection.session, ownCover],
   );
 
   const uploadAvatar = useCallback(
@@ -215,6 +262,7 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       setError("");
       try {
         const updated = await connection.session.client.updateOwnAvatar(targetAccount, bytes, contentType);
+        ownCover.rememberProfile(targetAccount, updated);
         if (mountedRef.current && activeAccountRef.current === targetAccount) setProfile(updated);
         broadcastOwnProfile(targetAccount, updated, selfListenerRef.current);
         const username = updated.username || ownUsername;
@@ -230,7 +278,7 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
         if (mountedRef.current && activeAccountRef.current === targetAccount) setSaving(false);
       }
     },
-    [accountId, connection.avatars, connection.session, ownUsername],
+    [accountId, connection.avatars, connection.session, ownCover, ownUsername],
   );
 
   const uploadCover = useCallback(
@@ -241,10 +289,21 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
       setError("");
       try {
         const updated = await connection.session.client.updateOwnCover(targetAccount, bytes, options);
+        ownCover.rememberProfile(targetAccount, updated);
         if (mountedRef.current && activeAccountRef.current === targetAccount) setProfile(updated);
-        coverRevRef.current = null;
+        let reloadPromise: Promise<string | null>;
+        if (updated.cover.available) {
+          reloadPromise = ownCover.load(targetAccount, updated.cover.revision ?? null, { force: true });
+        } else {
+          ownCover.remove(targetAccount);
+          reloadPromise = Promise.resolve(null);
+        }
         broadcastOwnProfile(targetAccount, updated, selfListenerRef.current);
-        await loadCover(targetAccount, updated);
+        const nextUrl = await reloadPromise;
+        if (mountedRef.current && activeAccountRef.current === targetAccount) {
+          if (!updated.cover.available) setCoverUrl(null);
+          else if (nextUrl) setCoverUrl(nextUrl);
+        }
         return updated;
       } catch (cause) {
         if (mountedRef.current && activeAccountRef.current === targetAccount) setError(readableProfileError(cause));
@@ -253,7 +312,7 @@ export function useOwnProfile(connection: Connection, accountId: string | null, 
         if (mountedRef.current && activeAccountRef.current === targetAccount) setSaving(false);
       }
     },
-    [accountId, connection.session.client, loadCover],
+    [accountId, connection.session.client, ownCover],
   );
 
   return {

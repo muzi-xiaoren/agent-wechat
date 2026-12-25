@@ -1,5 +1,59 @@
 # @agent-wechat/client-ui
 
+## 0.20.0
+
+### Minor Changes
+
+- [#1410](https://github.com/thisnick/agent-wechat/pull/1410) [`4667130`](https://github.com/thisnick/agent-wechat/commit/4667130183f4181818ef511debac2badc8d0c3e0) Thanks [@thisnick](https://github.com/thisnick)! - Mark a chat unread with `wx chats unread`, `PUT /threads/{thread}/unread-mark` or `markUnread()` in the TypeScript SDK. The mark is saved in the WeChat profile and sent to your other devices, and a mark made on another device arrives here. Chats now report `markedUnread` and `badgeCount`, and marking a chat read also removes the mark. Opening a chat on your phone now also marks it read here when the phone's notice doesn't name its last message; before, such a notice was skipped. `wechat-protocol` adds `NativeClient::notify_session_mark` and `parse_remote_thread_unread`; `wechat-profile` adds `apply_thread_unread_mark`. Thanks to @teest114514.
+
+### Patch Changes
+
+- [#1426](https://github.com/thisnick/agent-wechat/pull/1426) [`3d25403`](https://github.com/thisnick/agent-wechat/commit/3d25403db058aff7ff24e9a11c2035a62b33a1c4) Thanks [@thisnick](https://github.com/thisnick)! - Keep `idempotency_key_expired` and other store errors intact on `GET /v1/accounts/{account}/sends/by-idempotency-key` instead of masking them as `not_found`, and allow retrying unreceived single-media, batch, and text sends with their original idempotency key and uploaded sources after Check status confirms `404 not_found`.
+
+- Updated dependencies [[`55d341b`](https://github.com/thisnick/agent-wechat/commit/55d341bdf46ed3909e5337d000f38fcaca4f3503), [`4667130`](https://github.com/thisnick/agent-wechat/commit/4667130183f4181818ef511debac2badc8d0c3e0), [`1f3abb6`](https://github.com/thisnick/agent-wechat/commit/1f3abb60d8e1b3aadd9bbbbb67049b90f1749d6c), [`304ce3f`](https://github.com/thisnick/agent-wechat/commit/304ce3fbef5e3426fd59db89640fc426496fcc51), [`9a14a0e`](https://github.com/thisnick/agent-wechat/commit/9a14a0e11be9dd73b67588fc3e1bf6458b3d3afe), [`ca5f539`](https://github.com/thisnick/agent-wechat/commit/ca5f5395b0f5b061b46690fa2d95923a9443a21a), [`7251e52`](https://github.com/thisnick/agent-wechat/commit/7251e528494a6db6ab45faa6bc4a84c8834214d4), [`e055972`](https://github.com/thisnick/agent-wechat/commit/e055972d9202cfedae78e853dd3fbf86eb959703)]:
+  - @agent-wechat/shared@3.13.0
+
+## 0.19.3
+
+### Patch Changes
+
+- Updated dependencies [[`7ba95d2`](https://github.com/thisnick/agent-wechat/commit/7ba95d28e977ddfcafcb8e521d67759993c00b22)]:
+  - @agent-wechat/shared@3.12.0
+
+## 0.19.2
+
+### Patch Changes
+
+- [#1353](https://github.com/thisnick/agent-wechat/pull/1353) [`12501df`](https://github.com/thisnick/agent-wechat/commit/12501df858c4cf3f9e36c081587f9af4118f168b) Thanks [@thisnick](https://github.com/thisnick)! - Upgrade direct WeChat video calls to HD (1080p/720p) at up to 24 fps, prevent standard-codec peers from getting locked into Vcodec1 fallback, and decode compressed H.265/H.264 receive video locally via FFmpeg in the desktop app instead of capping desktop receive at 640x480 JPEG.
+
+## 0.19.1
+
+### Patch Changes
+
+- [#1333](https://github.com/thisnick/agent-wechat/pull/1333) [`03f0321`](https://github.com/thisnick/agent-wechat/commit/03f03211ab340bceedeeff549e50e203c48a99ec) Thanks [@thisnick](https://github.com/thisnick)! - Clear the Moments feed update dot whenever a fresh page-1 Moments feed load succeeds (including opening Moments from the sidebar even when the notified post is absent from page 1, SSE gap recovery, and post-publish refreshes), refresh and clear when clicking the sidebar Moment button or Feed tab while already on the Moments feed, and queue concurrent `markMomentsRead` calls instead of dropping newer cutoffs.
+
+## 0.19.0
+
+### Minor Changes
+
+- [#1328](https://github.com/thisnick/agent-wechat/pull/1328) [`0ce3ba8`](https://github.com/thisnick/agent-wechat/commit/0ce3ba8cd9aa2bd81a704c93ef449172ec0b45bf) Thanks [@thisnick](https://github.com/thisnick)! - Add scoped access key (API token) management in **Settings → Access keys** across the desktop and web UI, backed by registry schema v5 token metadata (`tokenPrefix`, `createdAt`, `lastUsedAt`, `revokedAt`), `wxk_`-prefixed token generation, typed `/v1/tokens` HTTP/SDK contracts, `GET /v1/status` caller `auth` capability metadata, human-readable `wx tokens list` table output, and protected `0600` token file export on desktop.
+
+### Patch Changes
+
+- Updated dependencies [[`d8babe8`](https://github.com/thisnick/agent-wechat/commit/d8babe8ee2fa3054132162e312607df35b5e1a3c), [`0ce3ba8`](https://github.com/thisnick/agent-wechat/commit/0ce3ba8cd9aa2bd81a704c93ef449172ec0b45bf)]:
+  - @agent-wechat/shared@3.11.0
+
+## 0.18.0
+
+### Minor Changes
+
+- [#1305](https://github.com/thisnick/agent-wechat/pull/1305) [`a9ce706`](https://github.com/thisnick/agent-wechat/commit/a9ce70609779b747ed1b37d9c0690aa13f8e0c36) Thanks [@thisnick](https://github.com/thisnick)! - Add an adjustable six-level **Chat font size** slider (`Small` 12px through `Largest` 20px, preserving the `Default` 13px size) under **Settings → General → Display**. Changes apply immediately across direct and group conversations (messages, quotes, in-chat cards, notices, and composer) and persist per device across reloads and desktop restarts; when a conversation is open behind Settings, sliding yields the dialog chrome for a live peek-through preview (falling back to a compact sample bubble otherwise).
+
+### Patch Changes
+
+- Updated dependencies [[`2a5f2ce`](https://github.com/thisnick/agent-wechat/commit/2a5f2ce925de6fb05c31ded9e250dd086e73926f)]:
+  - @agent-wechat/shared@3.10.1
+
 ## 0.17.0
 
 ### Minor Changes

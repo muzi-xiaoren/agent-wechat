@@ -1,6 +1,6 @@
 ---
 title: Read and follow chats
-description: List and search chats and messages, read shared articles, pin and fold chats, follow new messages as they arrive, mark chats read, read and organize your Favorites, and read Moments and their notices.
+description: List and search chats and messages, read shared articles, look up Mini Programs, pin and fold chats, follow new messages as they arrive, mark chats read or unread, read and organize your Favorites, and read Moments and their notices.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -134,10 +134,117 @@ The daemon opens the page the way WeChat does, signed in as your account, and re
 
 <Aside title="Good to know">
 - **Only article links are read.** A message with no link, or a link to another site, answers `article_link_required` (HTTP 409).
-- **A page with no article answers `article_unavailable` (HTTP 502)** with a factual `reason` (such as `timeout`, `destination_not_allowed`, `redirect_not_allowed`, `too_many_redirects`, `http_status` with integer `upstreamStatus`, `body_missing` or `body_empty`). `article_upstream_rejected` means WeChat refused to open the page for this account.
+- **A page with no article answers `article_unavailable` (HTTP 502)** with a factual `reason` (such as `timeout`, `destination_not_allowed`, `redirect_not_allowed`, `too_many_redirects`, `http_status` with integer `upstreamStatus`, `body_missing` or `body_empty`). `article_upstream_rejected` means WeChat refused to open the page for this account. `article_blocked` means WeChat sent the read to its blocked-page notice instead of the article; this case hasn't been confirmed with a real article yet.
 - **Each read asks WeChat once per page**, the same request the app makes when you tap the link.
 - **In the app, pictures load directly over HTTPS from WeChat's image hosts (`mmbiz.qpic.cn`, `mmbiz.qlogo.cn`)**, without sending a referrer. Pictures on other hosts in the desktop app, or any picture that doesn't load, are shown as links to open in your browser.
 </Aside>
+
+## Look up a Mini Program
+
+With a Mini Program's AppID (`wx` and 16 digits or letters `a` to `f`), you can see its public details and download the package WeChat would run. This doesn't open the program or run its code.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx miniprogram info APP_ID
+wx miniprogram fetch APP_ID --output demo.wxapkg
+wx miniprogram fetch APP_ID --unpack ./demo
+```
+
+`info` shows the name, description, icon, released version and the addresses the program may connect to. `fetch` saves the package as one file, or unpacks its files into a new directory. Give both options to get both.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/mini-programs/APP_ID"
+curl -H "Authorization: Bearer $TOKEN" -o demo.wxapkg \
+  "$WX/accounts/$ACCOUNT/mini-programs/APP_ID/packages/VERSION/whole"
+```
+
+`VERSION` is `release.version` from the first response. The first request needs `read` scope, and the package needs `media`.
+
+</TabItem>
+</Tabs>
+
+<Aside title="Good to know">
+- **Only the released version can be downloaded**, up to 32 MiB. If a new version comes out between the two requests, the second one answers `mini_program_package_changed` (HTTP 409).
+- **The package is someone else's code.** The daemon checks it against WeChat's MD5, which shows it arrived intact, not that it is safe to run.
+- **Nothing is saved in the daemon.** Each request asks WeChat again.
+</Aside>
+
+## Set a reminder about a message
+
+WeChat can remind you of a message later. Only you see the reminder.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx messages reminders add MESSAGE_ID --at 2026-12-24T09:00:00+08:00
+wx messages reminders list
+wx messages reminders remove REMINDER_ID
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"messageId":"MESSAGE_ID","remindAt":"2026-12-24T09:00:00+08:00"}' \
+  "$WX/accounts/$ACCOUNT/message-reminders"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/message-reminders"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/message-reminders/REMINDER_ID"
+```
+
+Listing needs `read` scope; adding and removing need `admin`.
+
+</TabItem>
+</Tabs>
+
+The time must be more than five minutes ahead. WeChat keeps the reminders, so the list also has those you set on your phone, and it shows only those that haven't fired yet. Each `add` sets another reminder: after `reminder_uncertain`, which means WeChat's answer was lost, look at the list before you try again. Messages WeChat offers no reminder for, such as calls, red packets and system notices, answer `reminder_message_unsupported`.
+
+## Translate a message
+
+WeChat can translate a text message, the reply text of a quote, or a voice note that was [turned into text](/use/media/#turn-a-voice-note-into-text).
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx messages translate MESSAGE_ID --to en
+wx messages translate MESSAGE_ID --clear
+```
+
+The command prints the translation, and who made it on standard error. `--clear` removes the saved translation, for which the account must be signed in.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"to":"en"}' "$WX/accounts/$ACCOUNT/messages/MESSAGE_ID/translation"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/messages/MESSAGE_ID/translation"
+```
+
+The response has the `text`, its language in `to`, and the `provider` that made it. `DELETE` removes the saved translation. The token needs `read` scope.
+
+</TabItem>
+</Tabs>
+
+The languages are the ones the official app has: `zh_CN`, `zh_TW`, `zh_HK`, `en`, `id`, `ms`, `es`, `ko`, `it`, `ja`, `pt`, `ru`, `th`, `vi`, `ar`, `tr`, `de` and `fr`. The message's text goes to WeChat for this.
+
+The translation is saved with the message, as the official app does, and the message then has it as `translation`. A message has one translation: another language replaces it, and asking for the saved language again returns it without asking WeChat. A recall removes it. `provider` says who made the text. A text saved in the WeChat profile is reported as `wechat`, because WeChat's own translation is the only one that is saved there today. Accept values you don't know.
+
+| Error | Meaning |
+| --- | --- |
+| `invalid_translation_language` | WeChat doesn't translate to that language. |
+| `translation_not_needed` | The message already is in that language. |
+| `voice_transcript_required` | Turn the voice note into text first. |
+| `translation_text_required` | The message has no text to translate. |
+| `translation_text_too_long` | The message's text is longer than 16 KiB. |
+| `translation_failed` | WeChat didn't translate it. You can try again, and a translation saved earlier stays. |
 
 ## Pin chats
 
@@ -275,6 +382,32 @@ Add `--json` for one JSON event per line. The first run starts from the newest e
 
 This marks the whole chat read on your other devices too. If the chat changed since you read it, the request is refused. Read the chat again and retry.
 
+## Mark a chat unread
+
+To come back to a chat later, mark it unread, as you can from the chat list in WeChat:
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx chats unread CHAT_ID
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" \
+  "$WX/accounts/$ACCOUNT/threads/CHAT_ID/unread-mark"
+```
+
+</TabItem>
+</Tabs>
+
+The chat then shows `markedUnread: true` and a `badgeCount` of at least 1. Its `unreadCount` still counts only unread messages. The mark goes to your other devices too: `remoteSync` in the response says whether WeChat accepted it. Marking the chat read, here or on another device, removes the mark. Official accounts and WeChat's built-in service chats can't be marked unread.
+
+If WeChat's answer is lost when you mark a chat read, `phoneNotification.state` is `needs_review` and your other devices may still show the chat as unread. To send the read again, mark the chat unread and then read.
+
 ## Read your Favorites
 
 <Tabs syncKey="client">
@@ -321,6 +454,7 @@ wx favorites set FAVORITE_ID --note $'Packing list\nTent\nStove\nLamp'
 wx favorites set FAVORITE_ID --note "Updated trip" --keep DATA_ID --image ./view.jpg
 wx favorites remove FAVORITE_ID
 wx favorites set FAVORITE_ID --add-tag Recipes --remove-tag Work
+wx favorites set FAVORITE_ID --starred true
 wx favorites tags rename TAG_ID Office
 wx favorites tags remove TAG_ID
 ```
@@ -342,6 +476,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorite
 curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"addTags":["Recipes"],"removeTags":["Work"]}' \
   "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"starred":true}' "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"text":"Packing list\nTent\nStove\nLamp"}' \
   "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/note"
@@ -360,6 +496,8 @@ You can also save a piece of text that isn't in any chat: give `text` instead of
 To make a note, give `note` with `text` for plain text, or `blocks` to mix text, pictures, videos and files in order (`--note`, `--image`, `--video`, `--file`, `--from-message` in the CLI; flags keep their order on the command line). Local media for the HTTP API is staged first with `POST /v1/accounts/{account}/uploads` and passed by `sourceId`; chat pictures, videos and files can be referenced by `messageId`. A note can hold up to 100,000 characters of text (10,000 per line) and up to 30 media attachments, with WeChat's official 200 MiB per-file limit (files above 25 MiB stream through chunked Favorites upload). Adding or editing favorites with large files can make `POST .../favorites` and `PUT .../favorites/FAVORITE_ID/note` take several minutes while media uploads, so configure a generous HTTP client timeout when calling the API directly (`wx` and the SDK use a one-hour upload timeout). Unlike a message or `text`, every add makes a new note, even with the same content.
 
 To edit a note, send `PUT .../favorites/FAVORITE_ID/note` with `text` or `blocks` (`wx favorites set FAVORITE_ID` with `--note`, `--keep`, `--image`, `--video`, `--file`, `--from-message`). Sending `text` replaces the note's text and keeps any stored pictures, videos and files after it; sending `blocks` sets the text and media in order, keeping stored items with `existing` (`--keep DATA_ID`, using the `dataId` from `GET .../favorites/FAVORITE_ID`) and dropping any that are omitted. The note keeps its ID, creation time and tags and moves to the top of the list. Before uploading, the daemon refreshes the note from WeChat so its tags and version are current; if the note's details are still incomplete, it refuses with `favorite_details_incomplete`. Only untitled notes of text, pictures, videos and files can be edited; notes that have a title (including the conflict copies described below) or contain voice recordings, locations, Markdown bodies or other unmodeled items are refused with `unsupported_favorite_note`, and any other favorite with `favorite_not_a_note`. If the note was changed elsewhere since the daemon last read it (on your phone, say, so WeChat returns `-435`), the daemon follows the official client: it leaves the original note untouched and saves your version as a new conflict-copy note titled `Conflicting edit(YYYY-M-D)`, returning `outcome: "conflict_copy"` with `conflictCopyId`. If the copy can't be saved at all, the edit fails with `favorite_note_conflict_unsaved`: the note changed elsewhere and nothing was saved, so read it again before retrying. Once the copy exists, repeating the same edit finishes or returns it. With `wx`, exit status 0 also covers `conflict_copy`, so check `outcome`. Repeating a conflicting edit with the same content within the temporary retry window (1 hour after the copy is confirmed, or up to 24 hours while pending) returns the same copy (or resends it if still pending) instead of overwriting the original or creating another copy; editing the original later with different content, after deleting the conflict copy, or once the retry window expires works normally.
+
+To star a favorite or take its star away, set `starred` to `true` or `false`; change tags in a separate request. The list and each favorite show `starred`. It is `null` (`unknown` in the CLI's text output) when that isn't known: while the favorite is `pending`, or after the official Linux client saved it, which leaves the star out.
 
 The token needs `admin` scope. Each result says whether WeChat `applied` the change, saved a `conflict_copy` (note edits only, with `conflictCopyId`), `refused` it (with WeChat's code), or left it `unconfirmed` because the reply didn't mention that favorite or tag; the daemon reads Favorites again right after a change, and that sync shows whether it happened. Tagging a favorite with a name no tag has creates the tag (at most 28 characters), and removing a tag from its last favorite deletes it. A favorite's tag list updates a moment later, when the daemon reads the change back from WeChat.
 
@@ -384,6 +522,8 @@ List the Moments feed, or one person's album, newest first. Each post shows its 
    wx moments list --author WXID
    ```
 
+   Add `--pinned` to list only the posts this person pinned to the top of their album.
+
 2. Pass the page's `next` value as `--before` to read older posts. Save a photo or video with its post ID and position:
 
    ```bash
@@ -399,12 +539,12 @@ curl -H "Authorization: Bearer $TOKEN" -o photo.jpg \
   "$WX/accounts/$ACCOUNT/moments/POST_ID/media/0/content"
 ```
 
-Add `author=WXID` for an album and `before=NEXT` for older posts.
+Add `author=WXID` for an album, `pinned=true` with it for only the pinned posts, and `before=NEXT` for older posts.
 
 </TabItem>
 </Tabs>
 
-The first page comes from WeChat; older pages come from the profile until it runs out of stored posts. To read an older page from WeChat again, for example to see new likes and comments, add `--refresh` (`refresh=true` in the HTTP API). Posts, photos and videos are saved in the profile in the official client's format. To like or comment, see [React to Moments](/use/send/#react-to-moments); to post or delete your own post, see [Post to Moments](/use/send/#post-to-moments).
+The first page comes from WeChat; older pages come from the profile until it runs out of stored posts. To read an older page from WeChat again, for example to see new likes and comments, add `--refresh` (`refresh=true` in the HTTP API). A post's `pinned` says whether its author had pinned it when it was last read. Posts, photos and videos are saved in the profile in the official client's format. To like or comment, see [React to Moments](/use/send/#react-to-moments); to post, pin or delete your own post, see [Post to Moments](/use/send/#post-to-moments).
 
 Photos and videos are downloaded only over encrypted connections, with the server's certificate checked. As in the official client, a video on one of WeChat's video servers comes through the Moments CDN; anything else comes from its own server over HTTPS. Where the official client would fall back to an unencrypted connection, agent-wechat uses HTTPS or refuses. If a server presents a certificate that isn't valid for its name, the download fails with `moments_media_certificate_mismatch` and the daemon log names the host and the names the certificate covers.
 
@@ -442,3 +582,28 @@ curl -X POST -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-not
 Repeating the request is safe and takes no idempotency key. When another device marks Moments notices read, the daemon updates the profile too.
 
 To react as notices arrive instead of listing them again, follow the [event stream](#follow-new-messages). Each stored notice arrives once as a `moment_notice.committed` event whose `data` is the notice as the list shows it, with the same `id`. When a deleted comment takes a notice off the list, a `moment_notice.removed` event names its `id`, `momentId` and `commentId`; ignore an `id` you haven't seen. When Moments notices are marked read locally (with unread notices updated) or from another device, `moment_notice.read` carries `origin`, `upTo` and `updated`. To answer a comment, see [React to Moments](/use/send/#react-to-moments).
+
+### Moments feed updates
+
+When a friend publishes a new post, WeChat marks your feed indicator on the next sync rather than pushing each post individually, and coalesces multiple posts between syncs into the latest post. Check the local indicator and unread notice count without calling WeChat:
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx moments status
+wx moments read
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moments/status"
+curl -X POST -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moments/read"
+```
+
+</TabItem>
+</Tabs>
+
+On the [event stream](#follow-new-messages), `moment_feed.updated` fires once when a newer unread friend post is observed (`latestMomentId`, `author`, `authorName`, `createdAt`) so you can fetch page 1 with `GET /moments` instead of polling blindly. Like the feed indicator returned by `GET /moments/status`, `moment_feed.updated` covers friend posts only — posts published by your own account emit `moment.published` instead (see [Post to Moments](/use/send/#post-to-moments)). `moment_feed.read` fires when you mark the feed read locally (`POST /moments/read`, `read-state` scope, no idempotency key) or when another device opens Moments.

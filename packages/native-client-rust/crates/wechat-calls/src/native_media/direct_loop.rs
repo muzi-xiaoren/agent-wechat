@@ -5,10 +5,8 @@ use super::*;
 use std::{collections::VecDeque, net::SocketAddr, net::UdpSocket};
 use wechat_protocol::calls::audio_packet::{LiveMediaError, MediaEpoch, OpenedPayload};
 
-/// Discard an unpaired half-packet only after a sustained silence gap
-/// (500 ms), preserving brief 20 ms scheduling jitter without dropping
-/// live speech frames in `frames_per_packet == 2` mode.
-const MAX_PENDING_PAIR_GAP_SLOTS: u64 = 25;
+#[path = "direct_audio_tx.rs"]
+mod audio_tx;
 
 /// Everything the direct media loop reads or changes between passes. Drop order
 /// does not matter for these fields: none has a `Drop` with side effects, and
@@ -40,7 +38,10 @@ pub(super) struct DirectLoop<'a, H: DirectMediaHost> {
     pub(super) tx_audio_buf: TxAudioJitterBuffer<H::Frame>,
     pub(super) pending: Option<(Vec<u8>, H::Frame)>,
     pub(super) pending_gap_slots: u64,
-    pub(super) rtp_sequence: u32,
+    pub(super) missing_audio_slots: u64,
+    pub(super) silence_half_slot: bool,
+    pub(super) silence_active: bool,
+    pub(super) rtp_sequence: u64,
     pub(super) rtp_timestamp: u64,
     pub(super) rx_order: RtpOrder,
     pub(super) rx_timeline: DirectRxAudioTimeline,
@@ -67,8 +68,14 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             // Drain multiple ready UDP datagrams per loop tick so video bursts
             // do not fall behind while still keeping audio pacing tight.
             self.receive_datagrams()?;
+            if !self.host.current() {
+                break;
+            }
             self.rx_trace.report();
             self.update_video()?;
+            if !self.host.current() {
+                break;
+            }
             self.send_audio()?;
         }
         Ok(())
@@ -76,7 +83,7 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
 
     fn receive_datagrams(&mut self) -> Result<()> {
         let mut drained = 0usize;
-        while drained < 64 {
+        while drained < 64 && self.host.current() {
             let recv_outcome = if let Some(early) = self.early_packets.pop_front() {
                 let n = early.len().min(self.buffer.len());
                 self.buffer[..n].copy_from_slice(&early[..n]);
@@ -118,7 +125,7 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
     fn receive_datagram(&mut self, n: usize) -> Result<()> {
         self.rx_trace.datagram(&self.buffer[..n]);
         let Ok((_magic, member)) = audio_packet::unverified_live_member(&self.buffer[..n]) else {
-            self.rx_trace.bad_header();
+            self.rx_trace.bad_header(&self.buffer[..n]);
             return Ok(());
         };
         if member == 0xffff {
@@ -332,10 +339,9 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             self.trace.drops += 1;
         }
         for frame in batch.frames {
-            ensure!(
-                self.host.current(),
-                "Call authority revoked before video delivery"
-            );
+            if !self.host.current() {
+                return Ok(());
+            }
             self.trace.frame(self.video_trace, &frame);
             if frame.is_keyframe {
                 // A recovery IDR (self-contained or bare, with
@@ -404,7 +410,9 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             .skip(admission.skip)
             .zip(offsets)
         {
-            ensure!(self.host.current(), "Call authority revoked before decode");
+            if !self.host.current() {
+                return Ok(());
+            }
             let pcm = match self.decoder.decode(packet) {
                 Ok(pcm) => pcm,
                 Err(error) => {
@@ -412,11 +420,13 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
                     return Err(error.into());
                 }
             };
-            ensure!(
-                self.host.current(),
-                "Call authority revoked before audio delivery"
-            );
+            if !self.host.current() {
+                return Ok(());
+            }
             self.host.receive_pcm_at(sample_offset, &pcm)?;
+            if !self.host.current() {
+                return Ok(());
+            }
             self.host.record(MediaMetric::DeliveredFrames, 1);
             self.rx_trace.pcm(&pcm);
         }
@@ -482,29 +492,30 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             }
             if let Some(video_rx_ch) = self.video {
                 // Pace multi-packet keyframes across loop ticks to avoid UDP micro-burst loss.
-                self.video_tx.drain_and_pace(
+                let refresh = self.video_tx.drain_and_pace(
                     video_rx_ch,
                     self.host.video_generation(),
                     now_ms,
                     4,
                     |bytes| self.video_rx.observe_tx_frame(bytes),
-                    |pkt_gen, pkt| {
+                    |pkt_gen, pkt, retry| {
                         if !self.host.current() || self.host.video_generation() != pkt_gen {
                             return Ok(VideoTxSendAction::StaleGeneration);
                         }
                         let sent_ms = elapsed_ms(self.started);
-                        match self.channel.seal_video(self.epoch, sent_ms, 1, true, pkt) {
-                            Ok(datagram) => {
-                                let _ =
-                                    self.host
-                                        .submit(self.socket, self.endpoint, &datagram, &[])?;
-                                self.video_arq_cache.record_sent(pkt, sent_ms);
-                                Ok(VideoTxSendAction::Sent)
-                            }
-                            Err(_) => Ok(VideoTxSendAction::SequenceExhausted),
-                        }
+                        submit_video(
+                            &mut self.video_arq_cache,
+                            pkt,
+                            sent_ms,
+                            retry,
+                            || self.channel.seal_video(self.epoch, sent_ms, 1, true, pkt),
+                            |datagram| self.host.submit(self.socket, self.endpoint, datagram, &[]),
+                        )
                     },
                 )?;
+                if refresh {
+                    self.host.on_peer_keyframe_requested();
+                }
             }
         }
         Ok(())
@@ -605,7 +616,7 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             self.video_rx.snapshot_p2s(
                 self.peer_member,
                 u32::from(self.connection_id),
-                P2S_CODEC_SUPPORT_H264_H265,
+                crate::video_stream::startup_codec_support(self.video_enc_mask),
                 now_ms,
             )
         } else {
@@ -659,152 +670,6 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
             );
         }
     }
-
-    fn send_audio(&mut self) -> Result<()> {
-        let current_generation = self.host.generation();
-        if self.encoder_generation != current_generation {
-            self.tx_audio_buf.clear();
-            self.pending_gap_slots = 0;
-        }
-        synchronize_encoder_generation(
-            &mut self.encoder,
-            &mut self.encoder_generation,
-            &mut self.pending,
-            current_generation,
-        )?;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(_, item)| !self.host.frame_current(item))
-        {
-            self.pending = None;
-            self.pending_gap_slots = 0;
-            self.host.record(MediaMetric::StaleFrames, 1);
-            self.encoder.reset()?;
-        }
-        let now = Instant::now();
-        self.tx_audio_buf.drain_from(
-            self.audio,
-            now,
-            |item| self.host.frame_current(item),
-            || self.host.record(MediaMetric::StaleFrames, 1),
-        );
-        let skipped_before = self.pacer.skipped_slots();
-        if !self.pacer.poll(self.started.elapsed())? {
-            return Ok(());
-        }
-        let skipped_now = self.pacer.skipped_slots().saturating_sub(skipped_before);
-        if self.rtp_sequence > 0 && skipped_now > 0 {
-            if self.pending.is_some() {
-                self.pending_gap_slots = self.pending_gap_slots.saturating_add(skipped_now);
-                if self.pending_gap_slots >= MAX_PENDING_PAIR_GAP_SLOTS {
-                    self.pending = None;
-                    self.encoder.reset()?;
-                    self.rtp_timestamp = self
-                        .rtp_timestamp
-                        .saturating_add(self.pending_gap_slots.saturating_mul(320));
-                    self.pending_gap_slots = 0;
-                }
-            } else {
-                self.rtp_timestamp = self
-                    .rtp_timestamp
-                    .saturating_add(skipped_now.saturating_mul(320));
-            }
-        }
-        let item = self.tx_audio_buf.pop(
-            now,
-            |item| self.host.frame_current(item),
-            || self.host.record(MediaMetric::StaleFrames, 1),
-        );
-        if let Some(item) = item {
-            self.send_audio_frame(item)
-        } else {
-            self.fill_missing_audio_slot()
-        }
-    }
-
-    fn send_audio_frame(&mut self, item: H::Frame) -> Result<()> {
-        self.pending_gap_slots = 0;
-        ensure!(
-            self.rtp_sequence <= u32::from(u16::MAX) && self.rtp_timestamp <= u64::from(u32::MAX),
-            "Call RTP sequence exhausted"
-        );
-        synchronize_encoder_generation(
-            &mut self.encoder,
-            &mut self.encoder_generation,
-            &mut self.pending,
-            item.generation(),
-        )?;
-        let encoded = self.encoder.encode(item.samples())?;
-        let sequence = self.rtp_sequence as u16;
-        let timestamp = self.rtp_timestamp as u32;
-        self.rtp_sequence += 1;
-        self.rtp_timestamp += 320;
-        if !self.host.frame_current(&item) {
-            self.host.record(
-                MediaMetric::StaleFrames,
-                1 + u64::from(self.pending.is_some()),
-            );
-            self.pending = None;
-            self.encoder.reset()?;
-            return Ok(());
-        }
-        if self.frames_per_packet == 1 {
-            let conf = audio_packet::ordinary95_single(0, sequence, timestamp, &encoded)?;
-            let datagram = self
-                .channel
-                .seal_audio(self.epoch, elapsed_ms(self.started), &conf)?;
-            if !self
-                .host
-                .submit(self.socket, self.endpoint, &datagram, &[&item])?
-            {
-                self.encoder.reset()?;
-            }
-        } else if let Some((first, first_item)) = self.pending.take() {
-            if self.host.frame_current(&first_item) && self.host.frame_current(&item) {
-                let conf = audio_packet::ordinary95_pair(0, sequence, timestamp, &first, &encoded)?;
-                let datagram =
-                    self.channel
-                        .seal_audio(self.epoch, elapsed_ms(self.started), &conf)?;
-                if !self.host.submit(
-                    self.socket,
-                    self.endpoint,
-                    &datagram,
-                    &[&first_item, &item],
-                )? {
-                    self.encoder.reset()?;
-                }
-            } else {
-                self.host.record(MediaMetric::StaleFrames, 2);
-                self.encoder.reset()?;
-            }
-        } else {
-            self.pending = Some((encoded, item));
-        }
-        Ok(())
-    }
-
-    fn fill_missing_audio_slot(&mut self) -> Result<()> {
-        if self.pending.is_some() {
-            self.pending_gap_slots = self.pending_gap_slots.saturating_add(1);
-            if self.pending_gap_slots >= MAX_PENDING_PAIR_GAP_SLOTS {
-                self.pending = None;
-                self.encoder.reset()?;
-                if self.rtp_sequence > 0 {
-                    self.rtp_timestamp = self
-                        .rtp_timestamp
-                        .saturating_add(self.pending_gap_slots.saturating_mul(320));
-                }
-                self.pending_gap_slots = 0;
-            }
-        } else if self.rtp_sequence > 0 {
-            self.rtp_timestamp = self.rtp_timestamp.saturating_add(320);
-        }
-        if !self.tx_audio_buf.is_priming() {
-            self.host.record(MediaMetric::InputUnderruns, 1);
-        }
-        Ok(())
-    }
 }
 
 /// True when a failed `open` closed the channel: the generation changed, or a
@@ -815,30 +680,22 @@ fn closed_channel(error: &anyhow::Error) -> bool {
         .is_some_and(|cause| cause.closes_channel())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::closed_channel;
-    use wechat_protocol::calls::audio_packet::LiveMediaError::*;
-
-    #[test]
-    fn only_causes_that_closed_the_channel_end_the_loop() {
-        // The same errors the loop ended on when it looked for "nonce" or
-        // "generation" in the message.
-        for (cause, ends) in [
-            (GenerationClosed, true),
-            (NonceConflict, true),
-            (CrossDirectionNonceReuse, true),
-            (AuthenticationFailed, false),
-            (RoomOrMemberMismatch, false),
-            (ProtectedMemberMismatch, false),
-            (UnsupportedFamilyOrExtension, false),
-        ] {
-            assert_eq!(closed_channel(&anyhow::Error::new(cause)), ends, "{cause}");
-            let wrapped = anyhow::Error::new(cause).context("open media packet");
-            assert_eq!(closed_channel(&wrapped), ends, "{cause}");
-        }
-        // Untyped failures, such as a packet too short for a Live header, are dropped.
-        let untyped = anyhow::anyhow!("Unsupported Live media packet shape");
-        assert!(!closed_channel(&untyped));
+// A retransmission request must not bypass a blocked original send.
+fn submit_video(
+    cache: &mut VideoArqSendCache,
+    packet: &[u8],
+    now_ms: u64,
+    retry: Option<Vec<u8>>,
+    seal: impl FnOnce() -> Result<Vec<u8>>,
+    send: impl FnOnce(&[u8]) -> Result<bool>,
+) -> Result<VideoTxSendAction> {
+    let action = VideoTxSendAction::submit(retry, seal, send)?;
+    if matches!(action, VideoTxSendAction::Sent) {
+        cache.record_sent(packet, now_ms);
     }
+    Ok(action)
 }
+
+#[cfg(test)]
+#[path = "direct_loop_tests.rs"]
+mod tests;

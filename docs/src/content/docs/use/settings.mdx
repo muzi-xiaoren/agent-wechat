@@ -8,7 +8,8 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 Open **Settings** in the app to manage device preferences under **General** (appearance,
 language, chat font size, call devices and preview, and desktop notifications), per-account
 settings under **Accounts** (account name, automatic downloads, per-account notifications and
-local cache), and hub connections under **Hubs**. Automatic downloads can also be set from the
+local cache), scoped [API tokens](/api/tokens/) and the hub owner key under **Access keys**,
+and hub connections under **Hubs**. Automatic downloads can also be set from the
 CLI or HTTP API.
 
 ## Language
@@ -118,7 +119,8 @@ not affected.
 
 Your account's identity — profile photo, Moments cover, name, gender, region, What's Up
 (signature), Tickle (pat suffix) and personal QR code — lives under **Me** rather than
-Settings.
+Settings. Changes made on your phone or another device sync into the local profile and
+live UI automatically without needing `--refresh`.
 
 <Tabs syncKey="client">
 <TabItem label="App">
@@ -163,8 +165,10 @@ field.
 - Changing your WeChat ID requires WeChat on your phone.
 - Once gender is set to Male or Female, WeChat allows switching between them but does not
   allow clearing it back to unset.
-- Uploaded avatars and Moments covers accept JPEG, PNG, WebP or GIF up to 10 MiB and are
-  converted to metadata-free JPEG before upload.
+- Uploaded avatars and Moments covers accept JPEG, PNG, WebP or GIF up to 10 MiB.
+  Avatars use at most 2560 pixels per edge and keep PNG within the 10 MiB limit; other inputs and oversized PNG outputs fall back to JPEG.
+  Moments covers always use JPEG. Source metadata is removed before upload.
+  WeChat may keep a small PNG or convert it to JPEG, and if WeChat rejects a high-resolution or PNG avatar it is retried once as a 1440 px JPEG.
 - The automatic-download limit is checked against the size the sender advertised, before the transfer
   starts. Checks on the downloaded bytes still apply.
 - Changing the limit doesn't scan old history. Use [attachment downloads](/use/media/#download-files)

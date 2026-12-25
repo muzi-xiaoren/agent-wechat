@@ -13,6 +13,9 @@ mod accepted_media_rows;
 #[path = "sync_commands.rs"]
 mod commands;
 #[cfg(test)]
+#[path = "sync_redelivery_tests.rs"]
+mod sync_redelivery_tests;
+#[cfg(test)]
 #[path = "sync_replay_tests.rs"]
 mod sync_replay_tests;
 
@@ -31,22 +34,13 @@ pub(super) struct ProjectionBlocked {
     peer_kind: Option<&'static str>,
     pub(super) reason: &'static str,
 }
-/// Blocker reasons for commands this build can't apply, where no later local
-/// work will change that: status and system controls with no supported effect
-/// (including session exit, opcode 5), own-account updates (commands 1, 35
-/// and 44), unknown commands, message types the profile writer doesn't
-/// support and unreadable control metadata. Since 2026-11-19 the owner treats these as
-/// handled instead of holding the batch and the official profile's saved sync
-/// position: `apply_sync_command_with_media` applies every supported part
-/// first, then skips the rest. Updates that wait on other local work don't
-/// hold their batch either: a group update, a sticker control, a superseded
-/// pin and contact fields with unresolved or unreadable controls are
-/// acknowledged at once, and the group refresh, sticker reconciliation or an
-/// exact contact lookup finishes them in the background. Deleting an existing
-/// contact through an unsupported path still holds: skipping it would leave a
-/// deleted contact in the profile for good.
-/// So does a recall (`revokemsg`) in a form this build doesn't accept:
-/// skipping it would leave the recalled message visible.
+/// Blocker reasons for commands this build can't apply: status/system controls
+/// with no supported effect, unknown commands, unsupported message types and
+/// unreadable control metadata. Treated as handled (since 2026-11-19) so the
+/// saved sync cursor can advance after supported parts apply. Background
+/// follow-ups (group refresh, sticker reconciliation, exact contact lookup) are
+/// also acknowledged at once; unsupported contact deletion and recall forms
+/// still hold the batch.
 const SKIPPED_BLOCKERS: [&str; 3] = [
     "unsupported_sync_control",
     "unsupported_message_projection_type",
@@ -101,12 +95,6 @@ pub(crate) fn projection_blocker(error: &anyhow::Error) -> Option<Value> {
         .and_then(|value| serde_json::to_value(value).ok())
 }
 pub(super) fn command_blocker(command: &SyncCommand) -> ProjectionBlocked {
-    // Linux 4.1.13.26 dispatch at 0x6226f90 (table 0x1f201bc) calls:
-    // 1 -> 0x6227930 -> ModUserInfo constructor 0x7ca80a0;
-    // 4 -> 0x6228370 -> DelContact constructor 0x7bfb450;
-    // 35 -> 0x62280d0 -> ModUserImg constructor 0x7cac120;
-    // 44 -> 0x6227d50 -> UserInfoExt constructor 0x7c9b410.
-    // These generated consumers establish types; complete SQL maps remain open.
     let classification = match command.id {
         1 => "mod_user_info",
         4 => "delete_contact",
@@ -389,7 +377,14 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
     let summary = match message.message_type {
         10000 => {
             let text = std::str::from_utf8(body)?;
-            crate::payments::stored_notice(text).unwrap_or_else(|| text.to_string())
+            let own = if message.outgoing {
+                &message.from
+            } else {
+                &message.to
+            };
+            crate::payments::stored_notice(text)
+                .or_else(|| crate::group_pin_notices::stored_notice(text, Some(own)))
+                .unwrap_or_else(|| text.to_string())
         }
         1 => std::str::from_utf8(body)?.to_string(),
         42 | 66 | 67 => crate::contact_cards::session_summary_for_card(
@@ -578,6 +573,9 @@ impl Core {
             receipt,
             origin,
         };
+        if matches!(command.id, 1 | 35 | 44) {
+            return self.apply_own_profile_sync_command(step);
+        }
         if command.id == 4 {
             return self.apply_contact_deletion(step);
         }
@@ -604,8 +602,8 @@ impl Core {
         } else {
             None
         };
-        let options = self.write_options(account, receipt)?;
-        let (location, keys) = self.profile_location_keys(account)?;
+        let peer = parsed.as_ref().map(|m| m.peer.as_str());
+        let (options, location, keys) = self.message_write_profile(account, receipt, peer)?;
         let target = commands::ProfileTarget {
             location: &location,
             keys: &keys,
@@ -985,8 +983,8 @@ impl Core {
         if text.is_empty() || text.len() > 64 * 1024 || source_xml.len() > 256 * 1024 {
             bail!(codes::INVALID_ACCEPTED_TEXT)
         }
-        let options = self.write_options(account, receipt)?;
-        let (location, keys) = self.profile_location_keys(account)?;
+        let (options, location, keys) =
+            self.message_write_profile(account, receipt, Some(destination))?;
         let state = self.account_state(account)?;
         let time = i64::try_from(created_at)?;
         for name in [&state.own_username, destination] {
@@ -1269,7 +1267,7 @@ pub(crate) mod encrypted_roundtrip {
             assert_eq!(value["type"], 48);
             assert_eq!(value["location"]["latitude"], 12.5);
             assert_eq!(value["location"]["mapType"], "supplied");
-            assert_eq!(value["location"]["coordinateSystem"], "unknown");
+            assert_eq!(value["location"]["coordinateSystem"], "wgs84");
             assert!(!value["body"].as_str().unwrap().contains("<msg>"));
             let raw = core
                 .profile_reader("one")
@@ -1986,7 +1984,8 @@ pub(crate) mod encrypted_roundtrip {
     }
 
     #[test]
-    fn own_account_updates_unknown_commands_and_unsupported_messages_are_skipped_as_handled() {
+    fn malformed_own_account_updates_unknown_commands_and_unsupported_messages_are_skipped_as_handled(
+    ) {
         let temporary = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
@@ -1999,7 +1998,7 @@ pub(crate) mod encrypted_roundtrip {
             },
             SyncCommand {
                 id: 44,
-                payload: b"private-extended-info".to_vec(),
+                payload: b"\xffprivate-extended-info".to_vec(),
             },
             SyncCommand {
                 id: 9999,
@@ -3045,8 +3044,8 @@ impl Core {
         {
             bail!(codes::INVALID_ACCEPTED_MEDIA)
         }
-        let options = self.write_options(account, receipt)?;
-        let (location, keys) = self.profile_location_keys(account)?;
+        let (options, location, keys) =
+            self.message_write_profile(account, receipt, Some(destination))?;
         let state = self.account_state(account)?;
         let time = i64::try_from(created_at)?;
         let subtype = if message_type == 49 {

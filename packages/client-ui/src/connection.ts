@@ -1,5 +1,6 @@
 import {
   NativeWeChatClient,
+  type NativeAuthContext,
   type NativeCallWebSocketFactory,
   type NativeIdentity,
   type NativeOperation,
@@ -15,6 +16,7 @@ import { AvatarCache } from "./avatar-cache.ts";
 import { clearCardAvatars, closeCardAvatars, invalidateCardAvatar } from "./card-avatar-cache.ts";
 import { MediaInbox } from "./media-inbox.ts";
 import { FavoriteMediaStore } from "./favorites/favorite-media-store.ts";
+import { OwnCoverCache } from "./me/own-cover-cache.ts";
 import { MomentMediaCache } from "./moments/moment-media-cache.ts";
 import { MessageRecall } from "./message-recall.ts";
 import { GroupMutations, validGroupReceipt } from "./group-creation.ts";
@@ -47,6 +49,8 @@ export type Connection = {
   serverId: string;
   /** Daemon version and build target reported by `/v1/status`. */
   hubVersion?: NativeIdentity;
+  /** Active bearer token capabilities reported by `/v1/status`, when supported by the hub. */
+  auth?: NativeAuthContext;
   loginAttempt: (account: string) => LoginAttempt;
   mediaOutbox: (account: string) => MediaOutbox;
   attachmentDrafts: AttachmentDrafts;
@@ -55,6 +59,7 @@ export type Connection = {
   incomingMedia: MediaInbox;
   favoriteMedia: FavoriteMediaStore;
   momentMedia: MomentMediaCache;
+  ownCover: OwnCoverCache;
   messageRecall: (message: NativeMessage) => MessageRecall;
   logout: (account: string) => Promise<NativeOperation>;
   clearLogout: (account: string) => void;
@@ -87,8 +92,13 @@ export async function connect(
   try {
     preferences = globalThis.localStorage;
   } catch {}
+  let tabStorage: Storage | undefined;
+  try {
+    tabStorage = globalThis.sessionStorage;
+  } catch {}
   cache = new BrowserCache(client.baseUrl.origin, status.serverId, {
     storage: preferences,
+    tabStorage,
   });
   const persistent = cache;
   const accounts = await client.accounts();
@@ -97,6 +107,7 @@ export async function connect(
     getItem(key: string): string | null {
       const value = persistent.readState<string>(account, key);
       if (typeof value === "string") return value;
+      if (persistent.removedState(account, key)) return null;
       try {
         return globalThis.sessionStorage.getItem(key);
       } catch {
@@ -116,7 +127,11 @@ export async function connect(
       } catch {}
     },
   });
-  const knownSends = new Map<string, Set<string>>();
+  /**
+   * The sends as the cache has them, or `undefined` for one it failed to save. Only the
+   * others are written: another tab may have changed the sends this tab didn't.
+   */
+  const savedSends = new Map<string, Map<string, PendingSend | undefined>>();
   const prefix = `agentwechat-receipts:${status.serverId}:`;
   const session = new HubSession(
     client,
@@ -127,9 +142,10 @@ export async function connect(
           try {
             legacy = JSON.parse(globalThis.sessionStorage?.getItem(prefix + account) ?? "[]");
           } catch {}
-          const parsed = [...(Array.isArray(legacy) ? legacy : []), ...persistent.states<PendingSend>(account, "send:")];
+          const saved = persistent.states<PendingSend>(account, "send:");
+          savedSends.set(account, new Map(saved.map((send) => [send.key, send])));
+          const parsed = [...(Array.isArray(legacy) ? legacy : []).filter((item) => !persistent.removedState(account, `send:${item?.key}`)), ...saved];
           const unique = [...new Map(parsed.filter((item) => item && typeof item.key === "string").map((item) => [item.key, item])).values()];
-          knownSends.set(account, new Set(unique.map((item) => item.key)));
           return Array.isArray(unique)
             ? unique
                 .filter(
@@ -138,6 +154,8 @@ export async function connect(
                     typeof s.text === "string" &&
                     typeof s.threadId === "string" &&
                     (s.dismissed === undefined || typeof s.dismissed === "boolean") &&
+                    (s.failed === undefined || typeof s.failed === "boolean") &&
+                    (s.retrySubmission === undefined || typeof s.retrySubmission === "boolean") &&
                     (s.quote === undefined || validQuoteReference(s.quote)) &&
                     (s.mentions === undefined || (s.threadId.endsWith("@chatroom") && validMentionReceipt(s.text, s.mentions))),
                 )
@@ -149,9 +167,12 @@ export async function connect(
       },
       write(account, sends) {
         const keys = new Set(sends.map((send) => send.key));
-        for (const key of knownSends.get(account) ?? []) if (!keys.has(key)) persistent.writeState(account, `send:${key}`, null);
-        for (const send of sends) persistent.writeState(account, `send:${send.key}`, send);
-        knownSends.set(account, keys);
+        const saved = savedSends.get(account);
+        const save = (key: string, send: PendingSend | null) =>
+          persistent.writeState(account, `send:${key}`, send, "receipts", () => savedSends.get(account)?.set(key, undefined));
+        for (const key of saved?.keys() ?? []) if (!keys.has(key)) save(key, null);
+        for (const send of sends) if (saved?.get(send.key) !== send) save(send.key, send);
+        savedSends.set(account, new Map(sends.map((send) => [send.key, send])));
         try {
           globalThis.sessionStorage.setItem(prefix + account, JSON.stringify(sends.slice(-50)));
         } catch {
@@ -175,11 +196,13 @@ export async function connect(
   const incomingMedia = new MediaInbox(client, persistent);
   const favoriteMedia = new FavoriteMediaStore(client);
   const momentMedia = new MomentMediaCache(client);
+  const ownCover = new OwnCoverCache(client, { persistent });
   const stopCache = persistent.onInvalidated((account) => {
     session.invalidateLocalCache(account);
     incomingMedia.clear(account);
     favoriteMedia.clear(account);
     momentMedia.clear(account);
+    ownCover.clear(account);
     avatars.clear(account);
     clearCardAvatars(client, account);
   });
@@ -193,6 +216,17 @@ export async function connect(
     incomingMedia.invalidateMessage(account, messageId);
     invalidateCardAvatar(client, account, messageId);
   });
+  const stopOwnProfileAvatar = session.onEvent((event, account) => {
+    if (event.kind !== "contact.updated" || event.data.source !== "remote_sync") return;
+    const ownUsername = session.snapshot().accounts.find((a) => a.id === account)?.ownUsername;
+    if (ownUsername && event.data.contactId === ownUsername) {
+      void avatars.revalidateOwn(account, ownUsername).catch(() => {});
+    }
+  });
+  const stopOwnProfileAvatarGap = session.onEventGap((account) => {
+    const ownUsername = session.snapshot().accounts.find((a) => a.id === account)?.ownUsername;
+    if (ownUsername) void avatars.revalidateOwn(account, ownUsername).catch(() => {});
+  });
   const groups = new Map<string, GroupMutations>();
   const pins = new Map<string, ThreadPinning>();
   const mutes = new Map<string, ThreadMuting>();
@@ -203,6 +237,7 @@ export async function connect(
     incomingMedia.clear(account);
     favoriteMedia.clear(account);
     momentMedia.clear(account);
+    ownCover.clear(account);
     avatars.clear(account);
     clearCardAvatars(client, account);
     media.get(account)?.close();
@@ -283,6 +318,7 @@ export async function connect(
       incomingMedia.clear(account);
       favoriteMedia.clear(account);
       momentMedia.clear(account);
+      ownCover.clear(account);
       avatars.clear(account);
       clearCardAvatars(client, account);
       await session.clearLocalCache(account);
@@ -299,6 +335,7 @@ export async function connect(
       }),
     serverId: status.serverId,
     hubVersion: status.version,
+    auth: status.auth,
     close() {
       stopSignOut();
       stopCache();
@@ -313,9 +350,12 @@ export async function connect(
       stopMedia();
       stopSettings();
       stopMediaInvalidation();
+      stopOwnProfileAvatar();
+      stopOwnProfileAvatarGap();
       incomingMedia.close();
       favoriteMedia.close();
       momentMedia.close();
+      ownCover.close();
       for (const recall of recalls.values()) recall.close();
       for (const pin of pins.values()) pin.close();
       for (const mute of mutes.values()) mute.close();
@@ -348,6 +388,7 @@ export async function connect(
     incomingMedia,
     favoriteMedia,
     momentMedia,
+    ownCover,
     messageRecall(message) {
       const key = JSON.stringify([message.accountId, message.id, message.serverId]);
       let recall = recalls.get(key);
@@ -363,7 +404,8 @@ export async function connect(
           },
           write(receipt) {
             try {
-              storage(message.accountId).setItem(storageKey, JSON.stringify(receipt));
+              if (receipt) storage(message.accountId).setItem(storageKey, JSON.stringify(receipt));
+              else storage(message.accountId).removeItem(storageKey);
             } catch {
               /* Memory keeps the admission key when storage is disabled. */
             }
@@ -446,6 +488,7 @@ export async function connect(
                           typeof item.name === "string" &&
                           ["file", "image", "voice", "video"].includes(item.kind) &&
                           (item.batch === undefined || validPendingMediaBatch(item.batch)) &&
+                          (item.retrySubmission === undefined || typeof item.retrySubmission === "boolean") &&
                           (item.quote === undefined || validQuoteReference(item.quote)),
                       )
                       .slice(-50)

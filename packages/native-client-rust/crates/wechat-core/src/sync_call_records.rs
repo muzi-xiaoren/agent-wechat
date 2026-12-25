@@ -90,8 +90,8 @@ impl Core {
             Some(CallRecordXml::LegacyInvite(invite)) => {
                 let created_at = i64::from(message.created_at);
                 if now.saturating_sub(created_at) < call_records::LEGACY_INVITE_EXPIRY_SECS {
-                    // The client rings for it; this daemon doesn't answer
-                    // legacy calls.
+                    // Fresh legacy invites are handled by the call service; keep
+                    // them out of settled call-record history until expired.
                     return Err(message_blocker(message).into());
                 }
                 if invite.room_id == 0 {
@@ -145,6 +145,7 @@ impl Core {
             ..
         } = step;
         let options = self.write_options(account, receipt)?;
+        self.ensure_biz_message_database_for_peer(account, receipt, &message.peer)?;
         let (location, keys) = self.profile_location_keys(account)?;
         let phase = format!("{receipt}:message-started");
         let existing = wechat_profile::find_projected_message(

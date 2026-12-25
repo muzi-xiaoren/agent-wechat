@@ -13,7 +13,7 @@ use wechat_protocol::calls::{
     video_packet::{
         p2s_codec_support_for, parse_rsm_packet_header, ReassembledVideoFrame, RsmIngestOutcome,
         RsmPacketHeader, RsmVideoPacketizer, RsmVideoReassembler, VideoP2sReport, VideoWireCodec,
-        P2S_CODEC_SUPPORT_H264_H265, P2S_CODEC_SUPPORT_VCODEC1,
+        P2S_CODEC_SUPPORT_H264_H265, P2S_CODEC_SUPPORT_VCODEC1, P2S_MAX_SIZE_FORMAT_640,
     },
     video_qos::{ScheduledIRequest, VideoKeyframePolicy, VideoNackTracker, VideoP2sAccumulator},
 };
@@ -29,7 +29,7 @@ const WATCH_KEYFRAME_REQUESTS: u8 = 3;
 
 /// `u8VCodecSupport` before any video arrived: the standard codecs among those the peer can
 /// encode, or Vcodec1 when it names none, as official receivers offer.
-fn startup_codec_support(peer_enc_mask: u32) -> u32 {
+pub(crate) fn startup_codec_support(peer_enc_mask: u32) -> u32 {
     match peer_enc_mask & P2S_CODEC_SUPPORT_H264_H265 {
         0 => P2S_CODEC_SUPPORT_VCODEC1,
         mask => mask,
@@ -61,6 +61,8 @@ pub(crate) struct VideoStreamReceiver {
     watching: bool,
     /// Frames were withheld, so no frame is passed on before the next keyframe.
     withheld: bool,
+    /// Normal P2S `u8MaxSizeFormat` reported at startup and steady state.
+    normal_max_size_format: u32,
 }
 
 impl VideoStreamReceiver {
@@ -75,6 +77,7 @@ impl VideoStreamReceiver {
             media_seen: false,
             watching: true,
             withheld: false,
+            normal_max_size_format: P2S_MAX_SIZE_FORMAT_640,
         }
     }
 
@@ -83,6 +86,13 @@ impl VideoStreamReceiver {
         self.keyframe_policy = self
             .keyframe_policy
             .with_proactive_initial_requests(max_attempts);
+        self
+    }
+
+    /// Configure normal and keyframe-recovery `u8MaxSizeFormat` values reported in P2S.
+    pub(crate) fn with_max_size_formats(mut self, normal: u32, recovery: u32) -> Self {
+        self.normal_max_size_format = normal;
+        self.keyframe_policy = self.keyframe_policy.with_max_size_formats(normal, recovery);
         self
     }
 
@@ -375,6 +385,7 @@ impl VideoStreamReceiver {
             play_fps: 0,
             codec_support_mask: startup_codec_support(peer_enc_mask),
             decode_type: NO_RX_CODEC,
+            max_size_format: self.normal_max_size_format,
             ..VideoP2sReport::default()
         }
     }
@@ -402,19 +413,44 @@ impl VideoStreamReceiver {
 
 /// Outcome returned by the host transmit callback passed to [`VideoTxPacer::drain_and_pace`].
 pub(crate) enum VideoTxSendAction {
-    /// Packet was sealed and submitted (or skipped without aborting video).
     Sent,
+    /// Retain the exact unsent datagram for the next media loop pass.
+    Blocked(Vec<u8>),
     /// Video generation or call authority changed; clear pending packets for the old generation.
     StaleGeneration,
     /// 16-bit video sequence space was exhausted; stop outbound video cleanly without aborting audio.
     SequenceExhausted,
 }
 
+impl VideoTxSendAction {
+    pub(crate) fn submit(
+        retry: Option<Vec<u8>>,
+        packet: impl FnOnce() -> Result<Vec<u8>>,
+        send: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<Self> {
+        let datagram = match retry.map(Ok).unwrap_or_else(packet) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(Self::SequenceExhausted),
+        };
+        if send(&datagram)? {
+            Ok(Self::Sent)
+        } else {
+            Ok(Self::Blocked(datagram))
+        }
+    }
+}
+
+// Match the video bridge's one-second frame age budget.
+const MAX_STALLED_FRAME_MS: u64 = 1_000;
+
 /// Shared outbound video packetizer, orientation metadata scheduler and burst pacer.
 pub(crate) struct VideoTxPacer {
     packetizer: RsmVideoPacketizer,
     queue: TxVideoQueue,
     pending_packets: VecDeque<(u32, Vec<u8>)>,
+    retry: Option<Vec<u8>>,
+    frame_started_ms: u64,
+    awaiting_keyframe: bool,
     exhausted: bool,
     last_vf_tx_ms: Option<u64>,
 }
@@ -429,6 +465,9 @@ impl VideoTxPacer {
             packetizer: RsmVideoPacketizer::new(own_member, stream_id).with_orientation(1),
             queue: TxVideoQueue::new(),
             pending_packets: VecDeque::new(),
+            retry: None,
+            frame_started_ms: 0,
+            awaiting_keyframe: false,
             exhausted: false,
             last_vf_tx_ms: None,
         }
@@ -440,6 +479,7 @@ impl VideoTxPacer {
     }
 
     /// Drain at most one next outbound frame when idle and transmit up to `max_burst` packets.
+    /// Returns true when the sender needs a new keyframe after persistent backpressure or queue overflow.
     pub(crate) fn drain_and_pace(
         &mut self,
         rx: &Receiver<DirectVideoTx>,
@@ -447,18 +487,30 @@ impl VideoTxPacer {
         now_ms: u64,
         max_burst: usize,
         mut on_new_frame: impl FnMut(usize),
-        mut send_packet: impl FnMut(u32, &[u8]) -> Result<VideoTxSendAction>,
-    ) -> Result<()> {
+        mut send_packet: impl FnMut(u32, &[u8], Option<Vec<u8>>) -> Result<VideoTxSendAction>,
+    ) -> Result<bool> {
         if current_vgen == 0 || self.exhausted {
             self.queue.clear();
             self.pending_packets.clear();
+            self.retry = None;
+            self.awaiting_keyframe = false;
             self.last_vf_tx_ms = None;
-            return Ok(());
+            return Ok(false);
         }
+        let overflow_refresh = self.queue.drain(rx, current_vgen);
         self.pending_packets
             .retain(|(gen_id, _)| *gen_id == current_vgen);
         if self.pending_packets.is_empty() {
-            if let Some(frame) = self.queue.next_frame(rx, current_vgen) {
+            self.retry = None;
+            while let Some(frame) = self.queue.pop_next() {
+                if self.awaiting_keyframe
+                    && !wechat_protocol::calls::video_packet::is_annexb_keyframe(
+                        frame.codec,
+                        &frame.annexb,
+                    )
+                {
+                    continue;
+                }
                 if let Ok(pkts) = self.packetizer.packetize(
                     frame.codec,
                     &frame.annexb,
@@ -466,6 +518,8 @@ impl VideoTxPacer {
                     frame.fps,
                     frame.kbps,
                 ) {
+                    self.awaiting_keyframe = false;
+                    self.frame_started_ms = now_ms;
                     on_new_frame(frame.annexb.len());
                     for pkt in pkts {
                         self.pending_packets.push_back((current_vgen, pkt));
@@ -484,27 +538,45 @@ impl VideoTxPacer {
                         }
                     }
                 }
+                break;
             }
         }
+        if self.retry.is_some()
+            && now_ms.saturating_sub(self.frame_started_ms) >= MAX_STALLED_FRAME_MS
+        {
+            self.retry = None;
+            self.pending_packets.clear();
+            // Keep a waiting keyframe while discarding stale dependent frames.
+            self.queue.drop_leading_non_keyframes();
+            self.last_vf_tx_ms = None;
+            self.awaiting_keyframe = true;
+            return Ok(true);
+        }
         for _ in 0..max_burst {
-            let Some((pkt_gen, pkt)) = self.pending_packets.pop_front() else {
+            let Some((pkt_gen, pkt)) = self.pending_packets.front() else {
                 break;
             };
-            match send_packet(pkt_gen, &pkt)? {
-                VideoTxSendAction::Sent => {}
+            match send_packet(*pkt_gen, pkt, self.retry.take())? {
+                VideoTxSendAction::Sent => {
+                    self.pending_packets.pop_front();
+                }
+                VideoTxSendAction::Blocked(datagram) => {
+                    self.retry = Some(datagram);
+                    break;
+                }
                 VideoTxSendAction::StaleGeneration => {
                     self.pending_packets.clear();
-                    break;
+                    return Ok(false);
                 }
                 VideoTxSendAction::SequenceExhausted => {
                     self.pending_packets.clear();
                     self.queue.clear();
                     self.exhausted = true;
-                    break;
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
+        Ok(overflow_refresh)
     }
 }
 
@@ -816,7 +888,7 @@ mod tests {
                 100,
                 4,
                 |b| observed_bytes += b,
-                |_gen, pkt| {
+                |_gen, pkt, _| {
                     sent.push(pkt.to_vec());
                     Ok(VideoTxSendAction::Sent)
                 },
@@ -834,7 +906,7 @@ mod tests {
                 105,
                 8,
                 |_| {},
-                |_gen, pkt| {
+                |_gen, pkt, _| {
                     sent.push(pkt.to_vec());
                     Ok(VideoTxSendAction::Sent)
                 },
@@ -862,7 +934,7 @@ mod tests {
                 1100,
                 4,
                 |_| {},
-                |_gen, _pkt| Ok(VideoTxSendAction::SequenceExhausted),
+                |_gen, _pkt, _| Ok(VideoTxSendAction::SequenceExhausted),
             )
             .unwrap();
         assert!(!pacer.has_pending_packets());
@@ -883,7 +955,7 @@ mod tests {
                 1200,
                 4,
                 |_| {},
-                |_gen, _pkt| {
+                |_gen, _pkt, _| {
                     post_exhaust_calls += 1;
                     Ok(VideoTxSendAction::Sent)
                 },
@@ -891,4 +963,43 @@ mod tests {
             .unwrap();
         assert_eq!(post_exhaust_calls, 0);
     }
+
+    #[test]
+    fn hd_p2s_reports_1080_steps_down_to_480_and_preserves_vcodec1_lock() {
+        use wechat_protocol::calls::video_packet::{
+            P2S_MAX_SIZE_FORMAT_1080, P2S_MAX_SIZE_FORMAT_480,
+        };
+        let mut rx = VideoStreamReceiver::new(0)
+            .with_max_size_formats(P2S_MAX_SIZE_FORMAT_1080, P2S_MAX_SIZE_FORMAT_480);
+        let startup = rx.startup_p2s(7, 0x3fdd, 1_000);
+        assert_eq!(startup.max_size_format, P2S_MAX_SIZE_FORMAT_1080);
+        assert_eq!(startup.codec_support_mask, P2S_CODEC_SUPPORT_H264_H265);
+
+        let mut tx = RsmVideoPacketizer::new(7, 1);
+        let mut pkt = tx
+            .packetize(
+                VideoWireCodec::H264,
+                &[0, 0, 0, 1, 0x41, 0x9a],
+                100,
+                24,
+                500,
+            )
+            .unwrap()
+            .remove(0);
+        pkt[0] = VideoWireCodec::Vcodec1.wire();
+        let _ = rx.ingest_rsm(1, &pkt, 1_100);
+        let live = rx.snapshot_p2s(7, 1, startup_codec_support(0x3fdd), 2_000);
+        assert_eq!(live.decode_type, 0);
+        assert_eq!(live.codec_support_mask, P2S_CODEC_SUPPORT_VCODEC1);
+        assert_eq!(live.max_size_format, P2S_MAX_SIZE_FORMAT_1080);
+
+        // Missing keyframes step down to 480 so 720p/640p Android peers also restart their encoders.
+        let recovery = rx.snapshot_p2s(7, 1, startup_codec_support(0x3fdd), 3_000);
+        assert_eq!(recovery.codec_support_mask, P2S_CODEC_SUPPORT_VCODEC1);
+        assert_eq!(recovery.max_size_format, P2S_MAX_SIZE_FORMAT_480);
+    }
 }
+
+#[cfg(test)]
+#[path = "video_backpressure_tests.rs"]
+mod backpressure_tests;

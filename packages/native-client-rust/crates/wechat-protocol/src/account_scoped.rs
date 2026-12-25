@@ -322,6 +322,9 @@ impl AsyncAccountRequest {
         /// Read one page of one person's Moments album.
         moments_user_page(request: &crate::moments::UserPageRequest) -> crate::moments::UserPage);
     scoped!(
+        /// Read one page of one person's Moments album with the pinned posts it carries.
+        moments_user_page_with_pinned(request: &crate::moments::UserPageRequest) -> (crate::moments::UserPage, crate::moments::PinnedPage));
+    scoped!(
         /// Read one Moments post; `None` when the server returns no post.
         moments_object_detail(id: u64) -> Option<crate::moments::SnsObject>);
     scoped!(
@@ -337,6 +340,12 @@ impl AsyncAccountRequest {
         /// Unlike a Moments post, delete one of its comments or delete this
         /// account's own post, once.
         moments_object_op(id: u64, op: crate::moments::ObjectOp) -> ());
+    scoped!(
+        /// Pin this account's own Moments post, or take its pin away.
+        moments_pin(id: u64, pinned: bool) -> ());
+    scoped!(
+        /// Read one page of the posts a person pinned.
+        moments_pinned(username: &str, cursor: u64) -> crate::moments::PinnedPage);
     scoped!(
         /// Read the Moments upload routes of `getcdndns`.
         moments_cdn_routes() -> crate::moments::SnsCdnRoutes);
@@ -428,13 +437,16 @@ impl AsyncAccountRequest {
         /// Fetch one joined group's invite QR code as raw reply bytes.
         group_qr_code_raw(group: &str) -> Vec<u8>);
     scoped!(
+        /// Pin one message in a joined group, or remove its pin, and return the raw reply bytes.
+        group_pin_change_raw(group: &str, change: &crate::GroupPinChange) -> Vec<u8>);
+    scoped!(
         /// Fetch the logged-in account's own profile (`getprofile`, CGI 302) as raw reply bytes.
         own_profile_raw() -> Vec<u8>);
     scoped!(
         /// Submit one or more self-profile oplog mutations (`oplog`, CGI 681) as raw reply bytes.
         own_profile_oplog_raw(ops: &[crate::own_profile::OwnProfileOplog]) -> Vec<u8>);
     scoped!(
-        /// Upload a JPEG own-account profile avatar (`uploadhdheadimg`, CGI 157).
+        /// Upload a JPEG or PNG own-account profile avatar (`uploadhdheadimg`, CGI 157).
         upload_own_avatar(jpeg_bytes: &[u8]) -> crate::own_profile::UploadedAvatar);
     scoped!(
         /// Fetch or reset the logged-in account's personal QR code (`getqrcode`, CGI 168) as raw reply bytes.
@@ -449,6 +461,11 @@ impl AsyncAccountRequest {
     scoped!(
         /// Recall one sent message.
         recall_message(request: &crate::MessageRecall) -> crate::MessageRecallReply);
+    scoped!(
+        /// Recall several sent messages of one chat. `None` marks an unknown outcome.
+        recall_messages(
+            request: &crate::BatchMessageRecall
+        ) -> Vec<Option<crate::MessageRecallReply>>);
     scoped!(
         /// Send one pat. A lost reply is an uncertain outcome; never retry it.
         send_pat(chat: &str, patted: &str, client_id: &str) -> crate::pat::SendPatResponse);
@@ -477,11 +494,38 @@ impl AsyncAccountRequest {
             request: &crate::red_packets::RedPacketDetailRequest
         ) -> crate::red_packets::RedPacketDetailReply);
     scoped!(
+        /// Create a reminder for one chat message and return its ID.
+        create_message_reminder(input: &crate::message_reminders::MessageReminderInput) -> String);
+    scoped!(
+        /// Remove one message reminder by its ID.
+        remove_message_reminder(id: &str) -> ());
+    scoped!(
+        /// List the message reminders that haven't fired yet.
+        message_reminders() -> Vec<crate::message_reminders::PendingMessageReminder>);
+    scoped!(
+        /// Translate texts to another language.
+        translate_texts(items: &[crate::msg_translate::TranslateTextInput], target_lang: &str) -> crate::msg_translate::TranslateReply);
+    scoped!(
+        /// Detect the language of a text.
+        detect_text_language(text: &str) -> crate::msg_translate::TextLangDetectReply);
+    scoped!(
+        /// Ask whether the service has the text of a voice note or wants its audio.
+        check_voice_trans(input: &crate::voice_trans::VoiceTransInput) -> crate::voice_trans::CheckVoiceReply);
+    scoped!(
+        /// Upload `len` bytes of a voice note from byte `start`.
+        upload_voice_for_trans(input: &crate::voice_trans::VoiceTransInput, start: u32, len: u32) -> crate::voice_trans::UploadVoiceTransReply);
+    scoped!(
+        /// Read the text recognised so far for a voice note.
+        get_voice_trans_result(voice_id: &str) -> crate::voice_trans::VoiceTransResult);
+    scoped!(
         /// Sync per-contact typing tickets (`bypinfosynctypingcontactticket`, CGI 17849).
         sync_typing_tickets(synckey: u64, scene: u32) -> crate::typing::TypingTicketSyncReply);
     scoped!(
         /// Tell the server a conversation was read.
         notify_read_session(request: &crate::SessionReadNotification) -> crate::SessionReadReply);
+    scoped!(
+        /// Tell other devices of this account that a conversation was marked unread or read.
+        notify_session_mark(request: &crate::SessionMarkNotification) -> crate::SessionReadReply);
     scoped!(
         /// Tell other devices of this account that Moments notices were read.
         notify_moment_notices_read(request: &crate::MomentNoticesReadNotification) -> crate::SessionReadReply);
@@ -506,6 +550,9 @@ impl AsyncAccountRequest {
     scoped!(
         /// Delete Favorites tags. Sent once.
         favorites_delete_tags(ids: &[u32]) -> crate::favorites::FavoriteChangeReply);
+    scoped!(
+        /// Star one Favorites item, or take its star away. Sent once.
+        favorites_star(id: u32, starred: bool) -> crate::favorites::FavoriteChangeReply);
     scoped!(
         /// Add a Favorites item. Sent once; repeat a lost add with the same client ID.
         favorites_add(request: &crate::favorites::FavoriteAddRequest) -> crate::favorites::FavoriteAddReply);
@@ -701,6 +748,32 @@ impl AsyncAccountRequest {
             .await
     }
 
+    /// Execute one legacy VoIP signaling request, retaining the verified reply
+    /// before its cookie is adopted.
+    pub async fn call_legacy_rpc<F, O>(
+        &mut self,
+        route: crate::calls::legacy::LegacyCallRoute,
+        request: Vec<u8>,
+        before_submit: F,
+        retain_reply: O,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+        O: Fn(&[u8]) -> Result<()> + MaybeSend + MaybeSync + 'static,
+    {
+        self.client
+            .call_rpc_async(
+                self.client.transport.clone(),
+                (route.command(), route.path()),
+                request,
+                self.client.options.timeout,
+                before_submit,
+                retain_reply,
+                None::<std::future::Pending<()>>,
+            )
+            .await
+    }
+
     /// Poll call notifications until a reply, `wait_timeout`, account shutdown
     /// or `cancellation` resolves. See [`NativeClient::call_live_sync_observed`].
     pub async fn call_live_sync<F, C, O>(
@@ -730,4 +803,10 @@ impl AsyncAccountRequest {
         /// Ask WeChat to authorize an http or https address for the signed-in account
         /// (`geta8key` family).
         resolve_web_a8key(request: &crate::webview_a8key::WebA8KeyRequest) -> crate::webview_a8key::WebA8KeyResponse);
+    scoped!(
+        /// Read a Mini Program's public information by AppID.
+        mini_program_info(app_id: &str) -> crate::miniprogram::MiniProgramInfo);
+    scoped!(
+        /// Ask where to download the whole package of a Mini Program's released version.
+        mini_program_package_link(app_id: &str, version: u32, md5: &str) -> crate::miniprogram::MiniProgramPackageLink);
 }

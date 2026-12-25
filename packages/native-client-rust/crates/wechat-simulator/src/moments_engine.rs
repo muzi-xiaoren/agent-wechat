@@ -35,6 +35,7 @@ const UNASSIGNED: &str = "<TimelineObject><id>0</id>";
 const MAX_XML: usize = 64 * 1024;
 
 pub(super) fn create(db: &Connection) -> Result<()> {
+    pins::create(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS moment_posts(account TEXT NOT NULL, id INTEGER NOT NULL,
             author TEXT NOT NULL, created INTEGER NOT NULL, text TEXT NOT NULL,
@@ -145,6 +146,14 @@ pub(super) fn request(db: &mut Connection, session: &Session, rpc: MomentsRpc) -
             let post = object(db, account, id)?.context("unknown_synthetic_moment")?;
             p::message(&[ok()?, p::bytes(2, &post)])?
         }
+        MomentsRpc::Pin { id, pinned } => {
+            pins::pin(db, account, id, pinned)?;
+            p::message(&[ok()?])?
+        }
+        MomentsRpc::PinnedPosts { username } => {
+            let posts = pins::posts(db, account, &username, 2)?;
+            p::message(&[vec![ok()?], posts].concat())?
+        }
         MomentsRpc::DeletePost { id } => {
             delete_own(db, account, id)?;
             p::message(&[ok()?])?
@@ -168,6 +177,9 @@ pub(super) fn request(db: &mut Connection, session: &Session, rpc: MomentsRpc) -
                 if let Some(tip) = notice {
                     fields.push(p::bytes(12, tip.as_bytes()));
                 }
+            }
+            if max_id == 0 {
+                fields.extend(pins::posts(db, account, &username, 19)?);
             }
             p::message(&fields)?
         }
@@ -462,13 +474,37 @@ pub(super) fn remote_notices_read(
     up_to: Option<u32>,
     notify_now: bool,
 ) -> Result<Value> {
+    let arg = up_to.map_or_else(String::new, |cutoff| cutoff.to_string());
+    let xml =
+        format!("<msg><op id=\"7\"><name>MomentsUnreadMsgStatus</name><arg>{arg}</arg></op></msg>");
+    queue_self_status_control(db, account, &xml, notify_now)
+}
+
+/// Answer [`Control::MomentFeedRead`]: queue an incoming `AddMsg` type 51
+/// (`StatusNotify` opcode 9, `MomentsTimelineStatus`) on the account's main
+/// sync stream so another device's feed read syncs into `sns/sns.db`.
+pub(super) fn remote_feed_read(
+    db: &mut Connection,
+    account: &str,
+    up_to: Option<u32>,
+    notify_now: bool,
+) -> Result<Value> {
+    let arg = up_to.map_or_else(String::new, |cutoff| format!("{cutoff},{cutoff}"));
+    let xml =
+        format!("<msg><op id=\"9\"><name>MomentsTimelineStatus</name><arg>{arg}</arg></op></msg>");
+    queue_self_status_control(db, account, &xml, notify_now)
+}
+
+fn queue_self_status_control(
+    db: &mut Connection,
+    account: &str,
+    xml: &str,
+    notify_now: bool,
+) -> Result<Value> {
     validate_account(account)?;
     seed(db, account)?;
     let tx = db.transaction()?;
     let self_user = own(account);
-    let arg = up_to.map_or_else(String::new, |cutoff| cutoff.to_string());
-    let xml =
-        format!("<msg><op id=\"7\"><name>MomentsUnreadMsgStatus</name><arg>{arg}</arg></op></msg>");
     let (_, command) = store_message(
         &tx,
         account,
@@ -648,6 +684,7 @@ fn object(db: &Connection, account: &str, id: u64) -> Result<Option<Vec<u8>>> {
     fields.extend(likes);
     fields.push(p::uint(10, comments.len() as u64));
     fields.extend(comments);
+    fields.push(pins::field(db, account, id)?);
     Ok(Some(p::message(&fields)?))
 }
 
@@ -900,6 +937,9 @@ pub(super) fn act(
     tx.commit()?;
     Ok(json!({"commentId": (comment_id != 0).then_some(comment_id)}))
 }
+
+#[path = "moments_pins.rs"]
+mod pins;
 
 #[cfg(test)]
 #[path = "moments_engine_tests.rs"]

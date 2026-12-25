@@ -23,7 +23,7 @@ use crate::moments_upstream::{MomentsReply, MomentsRequest};
 use crate::{moments, moments_view, Core};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wechat_error::{codes, ErrorCode};
 use wechat_profile::{
@@ -379,8 +379,9 @@ impl Core {
         let account = account.to_owned();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _guard = guard;
+            core.refuse_signed_out(&account)?;
             if core.store.pending_sync_count(&account)? == 0 {
-                core.publish_profile_checkpoint(&account)?;
+                core.save_profile_checkpoint(&account);
             }
             Ok(())
         })
@@ -433,11 +434,20 @@ impl Core {
                 self.skip_moments_command(account, id, index, item, skipped)?;
             }
         }
-        if let Some((position, top)) = newest_friend_post(&objects, &own) {
+        if let Some((position, tid, top, author_name)) = newest_friend_post(&objects, &own) {
             let index = object_commands[position];
-            self.write_commands(account, id, &reply, vec![(index, top)])
+            self.write_top_item(account, id, &reply, index, tid, top, author_name)
                 .await?;
         }
+        let deleted_in_reply: BTreeSet<u64> = groups
+            .iter()
+            .filter(|(_, group)| group.current.action_kind() == Some(SnsActionKind::DeletePost))
+            .map(|(_, group)| group.id)
+            .collect();
+        let own_posts =
+            crate::moments_feed_status::self_published_posts(&objects, &own, &deleted_in_reply);
+        self.announce_self_published_posts(account, own_posts)
+            .await?;
         groups.sort_by_key(|(_, group)| group.object_create_time);
         let mut read: BTreeMap<u64, bool> = BTreeMap::new();
         let mut later = Vec::new();
@@ -538,6 +548,74 @@ impl Core {
         }
     }
 
+    /// Applying a reply takes the account lock once per step, so a sign-out can
+    /// come between two of them. What is left then stays staged.
+    pub(crate) fn refuse_signed_out(&self, account: &str) -> Result<()> {
+        if self.store.runtime(account, "logged-out")?.is_some() {
+            anyhow::bail!(codes::AUTH_REQUIRED);
+        }
+        Ok(())
+    }
+
+    /// Write the feed's top-item red-dot row under the account lock and
+    /// announce `moment_feed.updated` once if it committed as an unread post.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_top_item(
+        self: &Arc<Self>,
+        account: &str,
+        batch: &str,
+        reply: &SyncReply,
+        index: usize,
+        tid: u64,
+        write: MomentSyncWrite,
+        author_name: Option<String>,
+    ) -> Result<()> {
+        let guard = self.lock_account(account).await?;
+        let core = self.clone();
+        let account_owned = account.to_owned();
+        let written = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let _guard = guard;
+            core.refuse_signed_out(&account_owned)?;
+            let (location, keys) = core.profile_location_keys(&account_owned)?;
+            let options = core.write_options(&account_owned, INTENT)?;
+            match wechat_profile::apply_moments_sync(&location, &keys, &[write], &options) {
+                Err(error) if profile_refused(&error) => return Ok(false),
+                result => result?,
+            }
+            core.announce_moment_feed_update(&account_owned, tid, author_name)?;
+            Ok(true)
+        })
+        .await
+        .context("account worker stopped")??;
+        if !written {
+            let item = &reply.commands[index];
+            self.skip_moments_command(account, batch, index, item, Skipped::Unwritable)?;
+        }
+        Ok(())
+    }
+
+    /// Announce remote `moment.published` events for self-authored posts
+    /// observed in a Moments sync reply under the account lock.
+    async fn announce_self_published_posts(
+        self: &Arc<Self>,
+        account: &str,
+        posts: Vec<(u64, crate::MomentPublishedEvent)>,
+    ) -> Result<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        let guard = self.lock_account(account).await?;
+        let core = self.clone();
+        let account_owned = account.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _guard = guard;
+            core.refuse_signed_out(&account_owned)?;
+            core.announce_remote_moment_published(&account_owned, posts)
+        })
+        .await
+        .context("account worker stopped")?
+    }
+
     /// Apply Moments sync writes to the profile in one transaction, then
     /// announce the notices they name, both under the account lock. `false`
     /// when the profile refuses the writes for good and nothing was written.
@@ -551,6 +629,7 @@ impl Core {
         let account = account.to_owned();
         tokio::task::spawn_blocking(move || -> Result<bool> {
             let _guard = guard;
+            core.refuse_signed_out(&account)?;
             let (location, keys) = core.profile_location_keys(&account)?;
             let options = core.write_options(&account, INTENT)?;
             match wechat_profile::apply_moments_sync(&location, &keys, &writes, &options) {
@@ -615,15 +694,24 @@ impl Core {
 }
 
 /// The red-dot row for a reply's posts, with the post's position in
-/// `objects`: the newest by creation time among those another account wrote
-/// (the post XML's author), as the official client picks it.
-fn newest_friend_post(objects: &[SnsObject], own: &str) -> Option<(usize, MomentSyncWrite)> {
+/// `objects`, post ID, and display name when present: the newest by creation
+/// time among those another account wrote (the post XML's author), as the
+/// official client picks it.
+fn newest_friend_post(
+    objects: &[SnsObject],
+    own: &str,
+) -> Option<(usize, u64, MomentSyncWrite, Option<String>)> {
     let mut newest: Option<(usize, &SnsObject, String)> = None;
     for (position, object) in objects.iter().enumerate() {
+        if object.no_change != 0 {
+            continue;
+        }
         let author = wechat_profile::stage_moment(&moments_view::object_input(object), false)
+            .ok()
             .map(|row| row.user_name)
-            .unwrap_or_else(|_| object.username.clone());
-        if author == own {
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| object.username.clone());
+        if author.is_empty() || author == own {
             continue;
         }
         if newest
@@ -639,7 +727,8 @@ fn newest_friend_post(objects: &[SnsObject], own: &str) -> Option<(usize, Moment
             username,
             create_time: object.create_time,
         };
-        (position, top)
+        let author_name = (!object.nickname.is_empty()).then(|| object.nickname.clone());
+        (position, object.id, top, author_name)
     })
 }
 
@@ -683,6 +772,9 @@ fn action_input(group: &SnsActionGroup) -> MomentActionGroupInput {
     }
 }
 
+#[cfg(test)]
+#[path = "moments_sync_catch_up_tests.rs"]
+mod catch_up_tests;
 #[cfg(test)]
 #[path = "moments_sync_tests.rs"]
 pub(crate) mod tests;

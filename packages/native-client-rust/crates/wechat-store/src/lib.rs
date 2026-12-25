@@ -42,7 +42,9 @@ pub use reliable_sync::ReliableStream;
 mod retention;
 pub mod runtime_keys;
 mod storage_usage;
+mod tokens;
 pub use runtime_keys::{audit_runtime, RuntimeAudit, MAX_RUNTIME_KEY};
+pub use tokens::*;
 mod queries;
 pub mod query_plan_guard;
 pub(crate) use queries as prefix_sql;
@@ -251,7 +253,7 @@ pub struct Account {
 }
 
 /// The `registry.sqlite` schema version after every migration.
-pub const REGISTRY_SCHEMA_VERSION: i64 = 4;
+pub const REGISTRY_SCHEMA_VERSION: i64 = 5;
 
 /// An open `control.sqlite` SQLite connection paired with the pinned admission
 /// descriptors that must outlive it on Unix (field order closes `db` first).
@@ -502,6 +504,11 @@ impl Store {
                 "../migrations/registry/V004__media_download_settings.sql"
             ))?;
         }
+        if version < 5 {
+            db.execute_batch(include_str!(
+                "../migrations/registry/V005__access_token_metadata.sql"
+            ))?;
+        }
         let server_id = db.query_row(
             "SELECT value FROM metadata WHERE key='server_id'",
             [],
@@ -687,6 +694,7 @@ impl Store {
         id: &str,
         destination: &Path,
         source_stopped: bool,
+        check: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<copy::Manifest> {
         let account = self
             .accounts()?
@@ -694,9 +702,9 @@ impl Store {
             .find(|a| a.id == id)
             .context("account is not registered")?;
         if account.storage_mode == "official" {
-            copy::copy_official_home(&account.profile_path, destination, source_stopped)
+            copy::copy_official_home(&account.profile_path, destination, source_stopped, check)
         } else {
-            copy::copy_profile(&account.profile_path, destination, source_stopped)
+            copy::copy_checked(&account.profile_path, destination, source_stopped, check)
         }
     }
     pub fn profile_leases(&self) -> Result<std::collections::BTreeMap<String, Vec<Lease>>> {

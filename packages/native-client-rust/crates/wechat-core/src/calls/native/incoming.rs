@@ -2,13 +2,14 @@
 //! this actor serializes that intent with authenticated cancellation and sync.
 use super::*;
 use crate::calls::notifications::{
-    IncomingCancellation, IncomingNotification, IncomingPreparation, IncomingRequest,
+    IncomingCancellation, IncomingControl, IncomingNotification, IncomingPreparation,
+    IncomingRequest,
 };
 use std::sync::mpsc::RecvTimeoutError;
 use wechat_calls::session::{IncomingPhase, NativeIncomingSession};
 use wechat_protocol::calls::incoming::NotificationPayload;
 
-type PreparationReply =
+pub(super) type PreparationReply =
     Arc<Mutex<Option<oneshot::Sender<std::result::Result<IncomingPreparation, CallServiceError>>>>>;
 const FIRST_ANSWER_WINDOW: Duration = Duration::from_secs(3);
 
@@ -25,9 +26,12 @@ pub(super) fn supported(inner: &Inner, authority: &AccountAuthority, caller: &st
 fn known_invitation(note: &IncomingNotification) -> bool {
     // Only the selected conference bytes describe the admitted operation.
     // Opaque outer-carrier fields remain in the original notification; the
-    // The verified ACK binds the room and our member before an offer is published.
-    matches!(&note.control.payload, NotificationPayload::Invite(invite) if invite.unknown_fields.is_empty())
-        && note.control.conference.unknown_fields.is_empty()
+    // verified ACK binds the room and our member before an offer is published.
+    let Some(control) = note.control.ilink() else {
+        return false;
+    };
+    matches!(&control.payload, NotificationPayload::Invite(invite) if invite.unknown_fields.is_empty())
+        && control.conference.unknown_fields.is_empty()
 }
 
 #[expect(clippy::too_many_lines)]
@@ -35,6 +39,10 @@ pub(super) async fn prepare(
     inner: Arc<Inner>,
     request: IncomingRequest,
 ) -> std::result::Result<IncomingPreparation, CallServiceError> {
+    if let IncomingControl::Legacy(invite) = &request.notification.control {
+        let invite = invite.clone();
+        return super::legacy_incoming::prepare(inner, request, invite).await;
+    }
     if !known_invitation(&request.notification)
         || !supported(
             &inner,
@@ -51,19 +59,19 @@ pub(super) async fn prepare(
     let Some(core) = inner.core.upgrade() else {
         return Ok(IncomingPreparation::Ignored);
     };
+    let Some(control) = request.notification.control.ilink() else {
+        return Ok(IncomingPreparation::Ignored);
+    };
     if !request
         .notification
         .core
         .upgrade()
         .is_some_and(|source| Arc::ptr_eq(&source, &core))
-        || !matches!(
-            request.notification.control.payload,
-            NotificationPayload::Invite(_)
-        )
+        || !matches!(control.payload, NotificationPayload::Invite(_))
     {
         return Ok(IncomingPreparation::Ignored);
     }
-    let NotificationPayload::Invite(invite) = &request.notification.control.payload else {
+    let NotificationPayload::Invite(invite) = &control.payload else {
         return Ok(IncomingPreparation::Ignored);
     };
     let (Some(room), Some(room_key), Some(member)) =
@@ -96,6 +104,7 @@ pub(super) async fn prepare(
         camera_enabled: AtomicBool::new(false),
         initial_camera_off_pending: AtomicBool::new(false),
         initial_camera_off_deadlines: Mutex::new(None),
+        duration_deadline: Mutex::new(None),
         rx_video_packets_seen: Arc::new(AtomicBool::new(false)),
         peer_camera_on: AtomicBool::new(true),
         video_watch: Mutex::default(),
@@ -215,7 +224,7 @@ pub(super) async fn prepare(
     receive.await.unwrap_or(Ok(IncomingPreparation::Uncertain))
 }
 
-fn reply_prepared(prepared: &PreparationReply, outcome: IncomingPreparation) -> bool {
+pub(super) fn reply_prepared(prepared: &PreparationReply, outcome: IncomingPreparation) -> bool {
     prepared
         .lock()
         .ok()
@@ -321,13 +330,19 @@ impl Actor {
         if self.drain_commands()? {
             return Ok(());
         }
-        let NotificationPayload::Invite(invite) = &self.request.notification.control.payload else {
+        let Some(NotificationPayload::Invite(invite)) = self
+            .request
+            .notification
+            .control
+            .ilink()
+            .map(|c| &c.payload)
+        else {
             bail!("Incoming invitation unavailable")
         };
         let is_video = self.worker.call_type == CallType::Video;
         let (offer, mut parameters) = if is_video {
             (
-                VoiceOffer::from_owned_random_video(
+                VoiceOffer::from_owned_random_video_hd(
                     self.state.device.client_version,
                     crypto::random::<32>()?,
                     VideoOfferOptions::default(),
@@ -424,14 +439,7 @@ impl Actor {
             "Incoming preparation receiver closed"
         );
         self.start_preconnect();
-        // Give the offered client a chance to answer before a blocking poll
-        // starts. The actor still serializes Join, cancellation and LiveSync.
-        let wait = FIRST_ANSWER_WINDOW.min(
-            self.request
-                .expires
-                .saturating_duration_since(Instant::now()),
-        );
-        if self.wait_for_commands(wait)? {
+        if self.wait_first_answer_window()? {
             return Ok(());
         }
         let mut first_poll = true;
@@ -452,22 +460,23 @@ impl Actor {
             if self.phase() == IncomingPhase::Joined {
                 if self.local_stop_requested()
                     || !self.worker.authorized()
-                    || self
-                        .joined_deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.worker.media_stop.load(Ordering::Acquire)
                 {
-                    return self.exit();
+                    return self.exit(false);
+                }
+                if self
+                    .joined_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return self.exit(true);
                 }
                 if let Err(error) = self.start_media() {
                     if error.is::<UnsupportedCallMedia>() {
-                        return self.exit();
+                        return self.exit(false);
                     }
                     return Err(error);
                 }
                 if self.media.is_some() {
-                    if self.worker.media_stop.load(Ordering::Acquire) {
-                        return self.exit();
-                    }
                     self.worker
                         .joined_commands_ready
                         .store(true, Ordering::Release);
@@ -517,11 +526,16 @@ impl Actor {
             } else {
                 self.poll()
             };
-            first_poll = false;
             match poll {
-                Ok(true) => return self.finish_remote(),
-                Ok(false) => {}
-                Err(error) if error.is::<CallLiveSyncInterrupted>() => continue,
+                Ok(PollOutcome::Terminal) => return self.finish_remote(),
+                Ok(PollOutcome::Submitted) => {
+                    first_poll = false;
+                }
+                Ok(PollOutcome::Unsent) => continue,
+                Err(error) if error.is::<CallLiveSyncInterrupted>() => {
+                    first_poll = false;
+                    continue;
+                }
                 Err(error) if error.is::<CallRpcNotSubmitted>() => {
                     if self.drain_commands()? {
                         return Ok(());
@@ -529,7 +543,7 @@ impl Actor {
                     if self.phase() == IncomingPhase::Joined
                         && (self.local_stop_requested() || !self.worker.authorized())
                     {
-                        return self.exit();
+                        return self.exit(false);
                     }
                     return Err(error);
                 }
@@ -537,13 +551,15 @@ impl Actor {
                     if error.is::<UnsupportedCallMedia>()
                         && self.phase() == IncomingPhase::Joined =>
                 {
-                    return self.exit()
+                    return self.exit(false)
                 }
                 Err(error) => return Err(error),
             }
             // A malformed peer must not turn a zero-timeout server into a busy
             // loop; this also bounds local command latency between polls.
-            thread::sleep(Duration::from_millis(10));
+            if !self.worker.duration_limit_due() {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
     fn phase(&self) -> IncomingPhase {
@@ -578,7 +594,8 @@ impl Actor {
             )?;
         Ok(())
     }
-    fn poll(&mut self) -> Result<bool> {
+    fn poll(&mut self) -> Result<PollOutcome> {
+        let was_acknowledged = self.phase() == IncomingPhase::Acknowledged;
         let ignored = self.ignored_cancellations;
         let result = self
             .session
@@ -595,10 +612,13 @@ impl Actor {
             .is_err_and(|error| error.is::<CallRpcNotSubmitted>())
         {
             if self.drain_commands()? {
-                return Ok(true);
+                return Ok(PollOutcome::Terminal);
+            }
+            if was_acknowledged && self.phase() == IncomingPhase::Joined {
+                return Ok(PollOutcome::Unsent);
             }
             if self.awaiting_reject() {
-                return Ok(false);
+                return Ok(PollOutcome::Unsent);
             }
             if self.ignored_cancellations != ignored
                 && self.worker.authorized()
@@ -607,10 +627,14 @@ impl Actor {
                 // A queued Cancel briefly fenced this unsent poll, then the
                 // source phase proved it inapplicable (for example after Join).
                 // Its task remains spent; the next normal poll gets a new task.
-                return Ok(false);
+                return Ok(PollOutcome::Unsent);
             }
             if let Some(terminal) = self.unanswered_after_unsent_poll()? {
-                return Ok(terminal);
+                return Ok(if terminal {
+                    PollOutcome::Terminal
+                } else {
+                    PollOutcome::Unsent
+                });
             }
         }
         let progress = result?;
@@ -641,7 +665,11 @@ impl Actor {
                 let _ = self.transport.runtime.block_on(sink.peer_camera(camera));
             }
         }
-        Ok(matches!(progress, SyncProgress::Terminal(_)))
+        Ok(if matches!(progress, SyncProgress::Terminal(_)) {
+            PollOutcome::Terminal
+        } else {
+            PollOutcome::Submitted
+        })
     }
     fn drain_commands(&mut self) -> Result<bool> {
         self.wait_for_commands(Duration::ZERO)
@@ -717,23 +745,31 @@ impl Actor {
                     .is_some_and(|core| Arc::ptr_eq(&core, &self.core)),
             "Incoming cancellation authority mismatch"
         );
+        let note_ctrl = note
+            .control
+            .ilink()
+            .context("Incoming cancellation payload mismatch")?;
         ensure!(
-            note.control.conference.unknown_fields.is_empty()
-                && note
-                    .control
+            note_ctrl.conference.unknown_fields.is_empty()
+                && note_ctrl
                     .carrier
                     .fields()
                     .iter()
                     .all(|field| (1..=2).contains(&field.number)),
             "Unknown incoming cancellation carrier fields"
         );
-        let NotificationPayload::Cancel(cancel) = &note.control.payload else {
+        let NotificationPayload::Cancel(cancel) = &note_ctrl.payload else {
             bail!("Incoming cancellation payload mismatch")
         };
         let ended = if let Some(session) = self.session.as_mut() {
             session.retire_cancel(&self.state, self.authority, cancel)?
         } else {
-            let NotificationPayload::Invite(invite) = &self.request.notification.control.payload
+            let Some(NotificationPayload::Invite(invite)) = self
+                .request
+                .notification
+                .control
+                .ilink()
+                .map(|c| &c.payload)
             else {
                 bail!("Missing original invitation")
             };
@@ -818,7 +854,7 @@ impl Actor {
                 if let Err(error) = result {
                     self.abort_preconnect();
                     if error.is::<UnsupportedCallMedia>() && self.phase() == IncomingPhase::Joined {
-                        self.exit()?;
+                        self.exit(false)?;
                         return Ok(BackendOutcome::Ended);
                     }
                     if error.is::<CallRpcNotSubmitted>() && self.drain_commands()? {
@@ -844,12 +880,14 @@ impl Actor {
                         // once instead of reviving it through the normal owner
                         // grace period. Established calls keep their own grace.
                         self.worker.media_stop.store(true, Ordering::Release);
-                        self.exit()?;
+                        self.exit(false)?;
                         return Ok(BackendOutcome::Ended);
                     }
                     return Err(error);
                 }
-                self.joined_deadline = Some(Instant::now() + self.inner.config.max_duration);
+                let deadline = Instant::now() + self.inner.config.max_duration;
+                self.joined_deadline = Some(deadline);
+                self.worker.arm_duration_deadline(deadline);
                 Ok(BackendOutcome::Admitted)
             }
             Operation::Reject => {
@@ -932,10 +970,12 @@ impl Actor {
                 return;
             }
         };
-        let guard = self.request.guard.clone();
+        let core = Arc::downgrade(&self.core);
+        let worker = self.worker.clone();
+        let mailbox = self.mailbox.clone();
         self.preconnect =
             PreconnectHandle::start(&self.worker, target, "incoming", move |answering| {
-                answering || guard.is_current()
+                answering || unanswered::preconnect_admitted(&core, &worker, &mailbox)
             });
     }
 
@@ -1061,15 +1101,17 @@ impl Actor {
         );
         Ok(())
     }
-    fn stop_media(&mut self) {
+    // Only a started transport that ran to a clean stop can complete a call.
+    // A silent call needs no decoded samples and no minimum duration.
+    fn stop_media(&mut self) -> bool {
         self.abort_preconnect();
+        self.worker.media_stop.store(true, Ordering::Release);
         if let Some(sink) = &self.sink {
             let _ = self.transport.runtime.block_on(sink.ending());
         }
-        self.worker.media_stop.store(true, Ordering::Release);
         if let Some(media) = self.media.take() {
             match media.join() {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => return true,
                 Ok(Err(error)) => {
                     let _ = record_media_failure(
                         &self.core,
@@ -1088,9 +1130,15 @@ impl Actor {
                 }
             }
         }
+        false
     }
     fn finish_remote(&mut self) -> Result<()> {
-        self.stop_media();
+        let status = self.session.as_ref().and_then(|s| s.peer_member_status());
+        let left = self
+            .sink
+            .as_ref()
+            .is_some_and(|sink| admission::peer_left(sink, status));
+        let success = self.stop_media() && left && self.worker.authorized();
         let result = match self.phase() {
             IncomingPhase::Finished => Ok(()),
             IncomingPhase::TerminalPending => self
@@ -1102,15 +1150,24 @@ impl Actor {
                     &mut self.state,
                     self.authority,
                     self.tasks.next()?,
-                    false,
+                    success,
                 ),
             _ => bail!("Incoming terminal context unavailable"),
         };
         self.inner
             .invalidate_app_session_on_error(&self.worker.lease.authority().account_id, result)
     }
-    fn exit(&mut self) -> Result<()> {
-        self.stop_media();
+    fn exit(&mut self, duration_limit_reached: bool) -> Result<()> {
+        let hangup = self
+            .sink
+            .as_ref()
+            .is_some_and(BackendSink::has_accepted_end);
+        let owner_current = self.sink.as_ref().is_some_and(BackendSink::is_current);
+        let normal_end = hangup
+            || (duration_limit_reached
+                && owner_current
+                && !self.worker.media_stop.load(Ordering::Acquire));
+        let success = self.stop_media() && normal_end && self.worker.authorized();
         let result = self
             .session
             .as_mut()
@@ -1120,7 +1177,7 @@ impl Actor {
                 &mut self.state,
                 self.authority,
                 self.tasks.next()?,
-                false,
+                success,
             );
         self.inner
             .invalidate_app_session_on_error(&self.worker.lease.authority().account_id, result)
@@ -1144,6 +1201,12 @@ pub(super) enum Command {
         result: oneshot::Sender<std::result::Result<IncomingCancellation, CallServiceError>>,
     },
 }
+
+enum PollOutcome {
+    Submitted,
+    Unsent,
+    Terminal,
+}
 pub(super) struct Mailbox {
     send: SyncSender<Command>,
     answer_queued: Notify,
@@ -1152,9 +1215,10 @@ pub(super) struct Mailbox {
     room_key: u64,
     member: AtomicU32,
     delivery: Mutex<()>,
+    pub(in crate::calls::native) unready_grace: unanswered::UnreadyGrace,
 }
 impl Mailbox {
-    fn new(room: u64, room_key: u64, member: u32) -> (Arc<Self>, Receiver<Command>) {
+    pub(super) fn new(room: u64, room_key: u64, member: u32) -> (Arc<Self>, Receiver<Command>) {
         let (send, receive) = mpsc::sync_channel(8);
         (
             Arc::new(Self {
@@ -1165,6 +1229,7 @@ impl Mailbox {
                 room_key,
                 member: AtomicU32::new(member),
                 delivery: Mutex::new(()),
+                unready_grace: unanswered::UnreadyGrace::default(),
             }),
             receive,
         )
@@ -1172,7 +1237,7 @@ impl Mailbox {
     pub(super) fn cancellation_pending(&self) -> bool {
         self.pending_cancellations.load(Ordering::Acquire) != 0
     }
-    fn publish_member(&self, member: u32) -> Result<()> {
+    pub(super) fn publish_member(&self, member: u32) -> Result<()> {
         let _delivery = self
             .delivery
             .lock()
@@ -1180,20 +1245,26 @@ impl Mailbox {
         self.member.store(member, Ordering::Release);
         Ok(())
     }
-    fn next(&self, command: Command) -> Command {
+    pub(super) fn next(&self, command: Command) -> Command {
         if matches!(&command, Command::Cancel { fenced: true, .. }) {
             self.pending_cancellations.fetch_sub(1, Ordering::AcqRel);
         }
         command
     }
     fn fences_submission(&self, note: &IncomingNotification) -> bool {
-        let NotificationPayload::Cancel(cancel) = &note.control.payload else {
+        if let Some((room_id, room_key)) = note.control.legacy_cancel() {
+            return u64::from(room_id) == self.room
+                && room_key.is_none_or(|key| key == self.room_key);
+        }
+        let Some(ctrl) = note.control.ilink() else {
+            return true;
+        };
+        let NotificationPayload::Cancel(cancel) = &ctrl.payload else {
             return true;
         };
         if !cancel.unknown_fields.is_empty()
-            || !note.control.conference.unknown_fields.is_empty()
-            || note
-                .control
+            || !ctrl.conference.unknown_fields.is_empty()
+            || ctrl
                 .carrier
                 .fields()
                 .iter()

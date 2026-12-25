@@ -14,17 +14,42 @@ import type {
   NativeTransferPage,
   TransferDirection,
   TransferActionResult,
+  ThreadUnreadMark,
   TextMentions,
 } from "./native.generated.js";
+const utf8Encoder = new TextEncoder();
+
+function isValidQuotePartialSelection(value: unknown): value is QuotePartialSelection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const partial = value as Record<string, unknown>;
+  if (Object.keys(partial).some((key) => key !== "text" && key !== "occurrence")) return false;
+  if (
+    typeof partial.text !== "string" ||
+    !partial.text ||
+    utf8Encoder.encode(partial.text).length > 16384 ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffe\uffff]/.test(partial.text)
+  ) {
+    return false;
+  }
+  if (
+    partial.occurrence !== undefined &&
+    (typeof partial.occurrence !== "number" || !Number.isInteger(partial.occurrence) || partial.occurrence < 0 || partial.occurrence > 0xffffffff)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isValidQuoteSendReference(quote: unknown): quote is QuoteSendReference {
   if (!quote || typeof quote !== "object" || Array.isArray(quote)) return false;
   const ref = quote as Record<string, unknown>;
-  if (Object.keys(ref).some((key) => key !== "messageId" && key !== "serverId")) return false;
+  if (Object.keys(ref).some((key) => key !== "messageId" && key !== "serverId" && key !== "partial")) return false;
   const hasMessageId = ref.messageId !== undefined;
   const hasServerId = ref.serverId !== undefined;
   if (!hasMessageId && !hasServerId) return false;
   if (hasMessageId && (typeof ref.messageId !== "string" || !ref.messageId || ref.messageId.length > 8192)) return false;
   if (hasServerId && (typeof ref.serverId !== "string" || !/^[1-9]\d{0,19}$/.test(ref.serverId) || BigInt(ref.serverId) > 18446744073709551615n)) return false;
+  if (ref.partial !== undefined && !isValidQuotePartialSelection(ref.partial)) return false;
   return true;
 }
 
@@ -32,9 +57,7 @@ export type NativeTextSendOptions = { quote?: QuoteSendReference; mentions?: Tex
 export type NativeTextMentionOptions = NativeTextSendOptions & { mentions: TextMentions };
 import type {
   AccountSettings,
-  ContactCardSendRequest,
   FavoriteMediaTransferRequest,
-  PatSendRequest,
   LoginRequest,
   MediaAsset,
   NativeMediaAssets,
@@ -65,8 +88,8 @@ import type {
   OfficialProfileSelection,
   OwnedMediaSource,
   QrRefresh,
+  QuotePartialSelection,
   QuoteSendReference,
-  ShareSendRequest,
 } from "./native.generated.js";
 export type * from "./native.generated.js";
 export { NATIVE_MAX_SOURCE_BYTES, NATIVE_MAX_ORDINARY_SOURCE_BYTES, NATIVE_MAX_VIDEO_SOURCE_BYTES } from "./native.generated.ts";
@@ -74,7 +97,7 @@ import { NATIVE_MAX_SOURCE_BYTES } from "./native.generated.ts";
 import { decimal, id, listQuery, NativeApiError } from "./native-transport.ts";
 import { NativeProfileMethods } from "./native-profile.ts";
 export { NativeApiError, validateNativeBaseUrl } from "./native-transport.ts";
-export type { NativeClientOptions, NativeListOptions } from "./native-transport.ts";
+export type { ExpiredRecall, NativeClientOptions, NativeListOptions } from "./native-transport.ts";
 export type { NativeBinaryContent, NativeImageQuality } from "./native-images.ts";
 export type { NativeOwnImage, NativeOwnQrCode } from "./native-profile.ts";
 /** Contact lists default to confirmed saved friends; all includes other cached people. */
@@ -189,29 +212,6 @@ export class NativeWeChatClient extends NativeProfileMethods {
   }
   operation(accountId: string, operationId: string, signal?: AbortSignal): Promise<NativeOperation> {
     return this.request(`v1/accounts/${id(accountId)}/account-operations/${id(operationId)}`, { signal });
-  }
-  /** Submit once with a stable key; inspect the returned operation after uncertainty. */
-  async recallMessage(accountId: string, messageId: string, serverId: string, idempotencyKey: string, signal?: AbortSignal): Promise<NativeOperation> {
-    if (typeof serverId !== "string" || !/^[1-9]\d{0,19}$/.test(serverId) || BigInt(serverId) > 18446744073709551615n)
-      throw new Error("Invalid exact recall server ID");
-    if (typeof idempotencyKey !== "string" || !idempotencyKey || idempotencyKey.length > 200 || /[\r\n]/.test(idempotencyKey))
-      throw new Error("Invalid recall idempotency key");
-    const operation = await this.request<NativeOperation>(`v1/accounts/${id(accountId)}/messages/${id(messageId)}/recall`, {
-      method: "POST",
-      headers: { "Idempotency-Key": idempotencyKey },
-      body: JSON.stringify({ serverId }),
-      signal,
-    });
-    if (
-      !operation ||
-      operation.accountId !== accountId ||
-      operation.kind !== "message_recall" ||
-      typeof operation.id !== "string" ||
-      !operation.id ||
-      typeof operation.state !== "string"
-    )
-      throw new Error("Native recall operation identity is invalid");
-    return operation;
   }
   /** Transfers still waiting for their receiver, newest first, read from the saved profile. */
   pendingTransfers(accountId: string, direction?: TransferDirection, signal?: AbortSignal): Promise<NativeTransferPage> {
@@ -360,6 +360,10 @@ export class NativeWeChatClient extends NativeProfileMethods {
       Math.max(this.timeoutMs, this.mediaTimeoutMs),
     );
   }
+  /** Star a favorite on WeChat, or take its star away. The favorite itself shows it with the sync that follows. */
+  setFavoriteStarred(accountId: string, favoriteId: number, starred: boolean): Promise<import("./native.generated.js").FavoriteTagsChange> {
+    return this.favoriteChange(`favorites/${id(String(favoriteId))}`, accountId, "PATCH", { starred });
+  }
   /** Rename a Favorites tag on WeChat. */
   renameFavoriteTag(accountId: string, tagId: number, name: string): Promise<import("./native.generated.js").FavoriteChange> {
     return this.favoriteChange(`favorite-tags/${id(String(tagId))}`, accountId, "PATCH", { name });
@@ -418,18 +422,20 @@ export class NativeWeChatClient extends NativeProfileMethods {
       signal,
     );
   }
-  /** Save privacy, the remark, the labels, a star or a block against the inspected version. It sets values, so after an uncertain result, send it again. */
+  /** Save privacy, the remark, the private description, the labels, a star or a block against the inspected version. It sets values, so after an uncertain result, send it again. */
   updateContact(accountId: string, username: string, input: NativeContactUpdate, signal?: AbortSignal): Promise<NativeOperation> {
     const action =
       input.labelIds !== undefined
         ? "set_labels"
         : input.remark !== undefined
           ? "update_remark"
-          : input.starred !== undefined
-            ? "star"
-            : input.blocked !== undefined
-              ? "block"
-              : "update_privacy";
+          : input.description !== undefined
+            ? "update_description"
+            : input.starred !== undefined
+              ? "star"
+              : input.blocked !== undefined
+                ? "block"
+                : "update_privacy";
     return this.contactMutation(accountId, `contacts/${id(username)}`, "PATCH", input, null, action, signal);
   }
   /** Delete this account's local request history; no server rejection or cancellation. Repeating it is harmless. */
@@ -593,25 +599,6 @@ export class NativeWeChatClient extends NativeProfileMethods {
   }
   send(accountId: string, sendId: string, signal?: AbortSignal): Promise<NativeSendIntent> {
     return this.request(`v1/accounts/${id(accountId)}/sends/${id(sendId)}`, { signal });
-  }
-  sendShare(accountId: string, input: ShareSendRequest, key: string, signal?: AbortSignal): Promise<NativeSendIntent> {
-    if (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error("An idempotency key is required");
-    return this.request(`v1/accounts/${id(accountId)}/sends`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify(input), signal });
-  }
-  /** Send a contact card (`"self"`, a contact ID, or an Official Account ID) to a conversation. */
-  sendContactCard(accountId: string, input: ContactCardSendRequest, key: string, signal?: AbortSignal): Promise<NativeSendIntent> {
-    if (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error("An idempotency key is required");
-    return this.request(`v1/accounts/${id(accountId)}/sends`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify(input), signal });
-  }
-  /** Start a Group Note (接龙) in a group, or add an entry to one with `joinMessageId`. */
-  sendGroupNote(accountId: string, input: import("./native.generated.js").GroupNoteSendRequest, key: string, signal?: AbortSignal): Promise<NativeSendIntent> {
-    if (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error("An idempotency key is required");
-    return this.request(`v1/accounts/${id(accountId)}/sends`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify(input), signal });
-  }
-  /** Pat a member of a chat (拍一拍). `referenceMessageId` is the message whose sender is patted. */
-  sendPat(accountId: string, input: PatSendRequest, key: string, signal?: AbortSignal): Promise<NativeSendIntent> {
-    if (!key || key.length > 200 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error("An idempotency key is required");
-    return this.request(`v1/accounts/${id(accountId)}/sends`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify(input), signal });
   }
   /** Forward one or more local messages to a single destination chat (one by one or combined). */
   async forwardMessages(accountId: string, input: MessageForwardRequest, key: string, signal?: AbortSignal): Promise<NativeOperation> {
@@ -1073,6 +1060,11 @@ export class NativeWeChatClient extends NativeProfileMethods {
   markRead(accountId: string, threadId: string, expectedVersion: string): Promise<unknown> {
     if (typeof expectedVersion !== "string" || !expectedVersion || expectedVersion.length > 128) throw new Error("Read version is required");
     return this.request(`v1/accounts/${id(accountId)}/threads/${id(threadId)}/read-state`, { method: "POST", body: JSON.stringify({ expectedVersion }) });
+  }
+
+  /** Mark a chat unread here and on the account's other devices. Marking it read removes the mark. */
+  markUnread(accountId: string, threadId: string): Promise<ThreadUnreadMark> {
+    return this.request<ThreadUnreadMark>(`v1/accounts/${id(accountId)}/threads/${id(threadId)}/unread-mark`, { method: "PUT" });
   }
 
   events(accountId: string, after = "0", limit = 100): Promise<{ items: NativeEvent[]; nextCursor: string }> {

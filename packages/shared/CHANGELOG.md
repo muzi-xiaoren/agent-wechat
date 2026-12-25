@@ -1,5 +1,60 @@
 # @agent-wechat/shared
 
+## 3.13.0
+
+### Minor Changes
+
+- [#1413](https://github.com/thisnick/agent-wechat/pull/1413) [`55d341b`](https://github.com/thisnick/agent-wechat/commit/55d341bdf46ed3909e5337d000f38fcaca4f3503) Thanks [@thisnick](https://github.com/thisnick)! - Recall up to 100 messages of one chat together with `wx messages recall ID... --server-id SERVER_ID...` or `POST /v1/accounts/{account}/messages/recall`. WeChat gets one request for all of them, and the result has one entry per message, because messages of the same batch can end differently. If one of them is too old to recall, nothing is recalled and the error names the messages that are too old. `wechat-protocol` gets `recall_messages` for the same request. Thanks @teest114514 for the original implementation.
+
+- [#1410](https://github.com/thisnick/agent-wechat/pull/1410) [`4667130`](https://github.com/thisnick/agent-wechat/commit/4667130183f4181818ef511debac2badc8d0c3e0) Thanks [@thisnick](https://github.com/thisnick)! - Mark a chat unread with `wx chats unread`, `PUT /threads/{thread}/unread-mark` or `markUnread()` in the TypeScript SDK. The mark is saved in the WeChat profile and sent to your other devices, and a mark made on another device arrives here. Chats now report `markedUnread` and `badgeCount`, and marking a chat read also removes the mark. Opening a chat on your phone now also marks it read here when the phone's notice doesn't name its last message; before, such a notice was skipped. `wechat-protocol` adds `NativeClient::notify_session_mark` and `parse_remote_thread_unread`; `wechat-profile` adds `apply_thread_unread_mark`. Thanks to @teest114514.
+
+- [#1436](https://github.com/thisnick/agent-wechat/pull/1436) [`1f3abb6`](https://github.com/thisnick/agent-wechat/commit/1f3abb60d8e1b3aadd9bbbbb67049b90f1749d6c) Thanks [@thisnick](https://github.com/thisnick)! - Set WeChat reminders about messages: `wx messages reminders add|list|remove`, or `GET` and `POST /v1/accounts/{account}/message-reminders` and `DELETE` on one of them. WeChat keeps the reminders, so the list has those set on a phone too. `wechat-protocol` gets `create_message_reminder`, `message_reminders` and `remove_message_reminder` for the requests behind it. Thanks @teest114514 for the original implementation.
+
+- [#1441](https://github.com/thisnick/agent-wechat/pull/1441) [`304ce3f`](https://github.com/thisnick/agent-wechat/commit/304ce3fbef5e3426fd59db89640fc426496fcc51) Thanks [@thisnick](https://github.com/thisnick)! - Translate a message with WeChat's own translation: `wx messages translate MESSAGE_ID --to en` or `POST /v1/accounts/{account}/messages/{message}/translation`. It works for a text message, the text of a reply, and a voice note that was turned into text. The translation is saved with the message, as the official app does, and the message then has it as `translation`, with the `provider` that made it. Another language replaces it, and `--clear` or `DELETE` on the same route removes it. `wechat-protocol` gets `translate_texts` and `detect_text_language` for the requests behind it. Thanks @teest114514 for the original implementation.
+
+- [#1404](https://github.com/thisnick/agent-wechat/pull/1404) [`9a14a0e`](https://github.com/thisnick/agent-wechat/commit/9a14a0e11be9dd73b67588fc3e1bf6458b3d3afe) Thanks [@thisnick](https://github.com/thisnick)! - Look up a Mini Program by its AppID with `wx miniprogram info` (name, description, icon, released version, subpackages and allowed addresses), and download its released package with `wx miniprogram fetch`, as a `.wxapkg` file or unpacked into a new directory. The package is checked against WeChat's MD5 and never run. The API adds `GET /v1/accounts/{account}/mini-programs/{app}` and `GET /v1/accounts/{account}/mini-programs/{app}/packages/{version}/whole`, and `wechat-protocol` adds the matching requests. Thanks to @teest114514.
+
+- [#1416](https://github.com/thisnick/agent-wechat/pull/1416) [`7251e52`](https://github.com/thisnick/agent-wechat/commit/7251e528494a6db6ab45faa6bc4a84c8834214d4) Thanks [@thisnick](https://github.com/thisnick)! - Send a location pin with `wx messages send CHAT_ID --location LAT,LON --title NAME` or `kind: "location"` on `POST /v1/accounts/{account}/sends`. The pin is saved to your own chat history like other messages. Coordinates are WGS-84, as GPS gives them, and are converted for mainland China, where WeChat uses GCJ-02; add `--coordinate-system gcj02` to send numbers copied from WeChat, Tencent Maps or Amap unchanged.
+
+  Locations you read are now WGS-84 too: for a pin or favorite in mainland China, `latitude` and `longitude` change by up to about 700 meters, and `coordinateSystem` is `wgs84` instead of `unknown`. The place of a Moments post is converted in the same way. WeChat's own numbers are in the new `wechatLatitude` and `wechatLongitude`. Elsewhere the numbers stay the same.
+
+  `wechat-protocol` gets `location::static_location_xml`, which builds the pin's message XML, and `wechat-profile` gets `ProfileReader::moment_place_ids`. Thanks @teest114514 for the original implementation.
+
+- [#1440](https://github.com/thisnick/agent-wechat/pull/1440) [`e055972`](https://github.com/thisnick/agent-wechat/commit/e055972d9202cfedae78e853dd3fbf86eb959703) Thanks [@thisnick](https://github.com/thisnick)! - Turn a voice note into text with WeChat's own transcription: `wx messages transcribe MESSAGE_ID` or `POST /v1/accounts/{account}/messages/{message}/transcript`. The daemon downloads the note if needed, sends its audio to WeChat and saves the text with the message, as the official app does. The message then has it as `transcript`, with the `provider` that made it, and asking again returns the saved text. OpenClaw's own voice transcription is unchanged. `wechat-protocol` gets the requests behind it as `check_voice_trans`, `upload_voice_for_trans` and `get_voice_trans_result`. `wechat-profile` reads and saves these results with `Message::saved_transcript`, `Message::saved_translation` and `apply_message_result`, and a recall now removes them, as in the official app. Thanks @teest114514 for the original implementation.
+
+### Patch Changes
+
+- [#1430](https://github.com/thisnick/agent-wechat/pull/1430) [`ca5f539`](https://github.com/thisnick/agent-wechat/commit/ca5f5395b0f5b061b46690fa2d95923a9443a21a) Thanks [@thisnick](https://github.com/thisnick)! - The place of a Moments post whose saved latitude and longitude are exchanged is now read in the right order, when the saved latitude is beyond 90 degrees and so can't be one. Other exchanged pairs can't be recognized and stay as saved.
+
+## 3.12.0
+
+### Minor Changes
+
+- [#1375](https://github.com/thisnick/agent-wechat/pull/1375) [`7ba95d2`](https://github.com/thisnick/agent-wechat/commit/7ba95d28e977ddfcafcb8e521d67759993c00b22) Thanks [@thisnick](https://github.com/thisnick)! - Add the `moment.published` consumer SSE event so clients listening on `/v1/accounts/{account}/events/stream` know when the account owner publishes a Moments post, while keeping `SnsTopItem_1`, `GET /v1/accounts/{account}/moments/status`, and `moment_feed.updated` strictly friend-only.
+
+  - **Local publish:** When `POST /v1/accounts/{account}/moments` is accepted, the daemon atomically transitions the `moment_post` operation to `done` and emits `moment.published` with `origin: "local"` and `operationId`.
+  - **Moments sync:** Self-authored posts observed in Moments sync (`CmdId 45`) emit `moment.published` with `origin: "remote"` (omitting `operationId`), skipping album cover updates (`contentStyle == 7`) and posts with a local deletion receipt. Both paths share the `event:moment-published:{momentId}` once-only receipt so a local publish followed by a sync echo or replay emits at most once.
+  - **SDK & docs:** Export `MomentPublishedEvent` and `MomentPublishedOrigin` in `@agent-wechat/shared` (`knownEvent` / `isEventKind` narrow on `"moment.published"`) and clarify friend-only vs self-published Moments event semantics in the English docs.
+
+## 3.11.0
+
+### Minor Changes
+
+- [#1327](https://github.com/thisnick/agent-wechat/pull/1327) [`d8babe8`](https://github.com/thisnick/agent-wechat/commit/d8babe8ee2fa3054132162e312607df35b5e1a3c) Thanks [@thisnick](https://github.com/thisnick)! - Expose Moments feed update wakeups (`SnsTopItem_1`) across the event stream, HTTP API, SDK, CLI, and client UI.
+
+  - **SSE events:** `moment_feed.updated` fires once per newly observed unread friend post ID (`latestMomentId`, `author`, `authorName`, `createdAt`) when Moments sync (`CmdId 45`) updates `SnsTopItem_1`, deduplicated so server re-delivery of the same top post on later notice syncs does not re-emit. Because WeChat delivers ordinary friend posts on periodic heartbeat/sync and coalesces bursts to the latest post, consumers should fetch page 1 via `GET /moments` on wakeup. `moment_feed.read` fires when the feed indicator is marked read locally or from another device (`MomentsTimelineStatus`, AddMsg type 51 opcode 9).
+  - **HTTP API, SDK & CLI:** Added `GET /v1/accounts/{a}/moments/status` (local `sns.db` read returning `feed` indicator and `unreadNoticeCount` without querying WeChat) and `POST /v1/accounts/{a}/moments/read` (`read-state` scope, idempotent, no `Idempotency-Key`), with SDK methods `momentsStatus()` and `markMomentsRead()`, and CLI commands `wx moments status` and `wx moments read [--up-to]`.
+  - **Client UI:** Added the Moments left-rail dot (shown when unread friend posts exist with 0 unread notices; numeric notice badge retains precedence), `Feed` tab dot, and a non-disruptive in-feed wakeup pill ("New posts · Latest from … · Refresh") that refreshes page 1 and marks the feed read on click, clearing immediately on remote `moment_feed.read`.
+  - **Published Rust crates:** `wechat-protocol` adds `RemoteMomentFeedRead` and `parse_remote_moment_feed_read` (`MomentsTimelineStatus`, opcode 9). `wechat-profile` adds `MomentFeedIndicatorRecord`, `MomentFeedRead`, `ProfileReader::moment_feed_indicator`, `ProfileReader::unread_moment_notice_count`, and `apply_moment_feed_read`.
+
+- [#1328](https://github.com/thisnick/agent-wechat/pull/1328) [`0ce3ba8`](https://github.com/thisnick/agent-wechat/commit/0ce3ba8cd9aa2bd81a704c93ef449172ec0b45bf) Thanks [@thisnick](https://github.com/thisnick)! - Add scoped access key (API token) management in **Settings → Access keys** across the desktop and web UI, backed by registry schema v5 token metadata (`tokenPrefix`, `createdAt`, `lastUsedAt`, `revokedAt`), `wxk_`-prefixed token generation, typed `/v1/tokens` HTTP/SDK contracts, `GET /v1/status` caller `auth` capability metadata, human-readable `wx tokens list` table output, and protected `0600` token file export on desktop.
+
+## 3.10.1
+
+### Patch Changes
+
+- [#1315](https://github.com/thisnick/agent-wechat/pull/1315) [`2a5f2ce`](https://github.com/thisnick/agent-wechat/commit/2a5f2ce925de6fb05c31ded9e250dd086e73926f) Thanks [@muzi-xiaoren](https://github.com/muzi-xiaoren)! - Preserve PNG avatars within the 10 MiB upload limit (stripping source metadata and falling back to JPEG if PNG output exceeds 10 MiB) and raise the prepared avatar edge limit to 2560 pixels across `wechat-media` and the desktop crop dialog without enlarging smaller crops. Lower CGI 157 avatar upload chunks to 192 KiB with mid-stream transport fallback to 60 KiB / 8 KiB (excluding server rejections), automatically retry once as a 1440 px JPEG if WeChat rejects a PNG or >1440 px upload with `ret = -2`, project validated server-returned PNG or JPEG avatars (within 2 MiB, with bounded JPEG fallback) into `head_image.db`, preserve explicit binary `Content-Type` headers in `@agent-wechat/shared`, and keep Moments covers on the existing JPEG path. Thanks @muzi-xiaoren!
+
 ## 3.10.0
 
 ### Minor Changes

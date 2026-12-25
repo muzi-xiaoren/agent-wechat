@@ -320,6 +320,7 @@ enum TranscodeOutputTx {
 pub struct VideoTranscoder {
     ffmpeg: PathBuf,
     config: TranscodeConfig,
+    edge_limits: bool,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Option<TranscodeOutputRx>,
@@ -329,8 +330,22 @@ pub struct VideoTranscoder {
 impl VideoTranscoder {
     /// Start a streaming transcoder for `config`.
     pub fn start(config: TranscodeConfig) -> Result<Self> {
+        Self::start_inner(config, false)
+    }
+
+    /// Fit the rotated picture within the long and short edges of the configured
+    /// rectangle, swapping the limits when the output orientation changes.
+    ///
+    /// Unlike [`Self::start`], this also accepts same-codec `Deg0` configurations
+    /// so oversized receive streams can be downscaled without changing codec or
+    /// rotation.
+    pub fn start_with_edge_limits(config: TranscodeConfig) -> Result<Self> {
+        Self::start_inner(config, true)
+    }
+
+    fn start_inner(config: TranscodeConfig, edge_limits: bool) -> Result<Self> {
         ensure!(
-            config.from != config.to || config.rotation != VideoRotation::Deg0,
+            edge_limits || config.from != config.to || config.rotation != VideoRotation::Deg0,
             "Pass-through codecs without rotation must not spawn a transcoder"
         );
         ensure!(
@@ -348,10 +363,11 @@ impl VideoTranscoder {
         let ffmpeg = caps
             .ffmpeg_path
             .context("FFmpeg binary unavailable for video transcoding")?;
-        let (child, stdin, rx, reader) = spawn_worker(&ffmpeg, config)?;
+        let (child, stdin, rx, reader) = spawn_worker(&ffmpeg, config, edge_limits)?;
         Ok(Self {
             ffmpeg,
             config,
+            edge_limits,
             child: Some(child),
             stdin: Some(stdin),
             rx: Some(rx),
@@ -430,7 +446,7 @@ impl VideoTranscoder {
     /// with inline parameter sets (`VPS`/`SPS`/`PPS` + `IDR`).
     pub fn request_keyframe(&mut self) -> Result<()> {
         self.shutdown_worker();
-        let (child, stdin, rx, reader) = spawn_worker(&self.ffmpeg, self.config)?;
+        let (child, stdin, rx, reader) = spawn_worker(&self.ffmpeg, self.config, self.edge_limits)?;
         self.child = Some(child);
         self.stdin = Some(stdin);
         self.rx = Some(rx);
@@ -465,6 +481,7 @@ impl Drop for VideoTranscoder {
 fn spawn_worker(
     ffmpeg: &Path,
     config: TranscodeConfig,
+    edge_limits: bool,
 ) -> Result<(Child, ChildStdin, TranscodeOutputRx, JoinHandle<()>)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -529,19 +546,25 @@ fn spawn_worker(
         VideoRotation::Deg180 => "hflip,vflip,",
         VideoRotation::Deg270 => "transpose=2,",
     };
-    let scale = if config.to == VideoCodec::Jpeg {
-        // Explicitly convert limited-range decoder output to full-range YUV for MJPEG
-        // so FFmpeg 7.1/8.0 strict standards compliance never rejects yuv420p frames.
-        format!(
-            "{rotate_prefix}scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:out_range=full,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=full",
-            config.width, config.height
+    let (width, height) = if edge_limits {
+        let long = config.width.max(config.height);
+        let short = config.width.min(config.height);
+        (
+            format!("if(gte(iw,ih),{long},{short})"),
+            format!("if(gte(iw,ih),{short},{long})"),
         )
     } else {
-        format!(
-            "{rotate_prefix}scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            config.width, config.height
-        )
+        (config.width.to_string(), config.height.to_string())
     };
+    // MJPEG needs a full-range conversion for FFmpeg 7.1/8.0 strict compliance.
+    let range = if config.to == VideoCodec::Jpeg {
+        ":out_range=full"
+    } else {
+        ""
+    };
+    let scale = format!(
+        "{rotate_prefix}scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease{range},scale=trunc(iw/2)*2:trunc(ih/2)*2{range}"
+    );
     let scale = if config.from == VideoCodec::Jpeg {
         // `mpjpeg` input is stamped at 25 fps; give every image its own frame slot. `setpts=N`
         // would start again whenever the image size changes.
@@ -998,6 +1021,56 @@ mod tests {
     }
 
     #[test]
+    fn hd_edge_limits_follow_rotated_h264_and_hevc_pictures() {
+        let caps = probe_video_capabilities();
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            if !caps.can_transcode(VideoCodec::Jpeg, codec)
+                || !caps.can_transcode(codec, VideoCodec::Jpeg)
+            {
+                continue;
+            }
+            for (source, bounds, expected) in [
+                ((1920, 1080), (1920, 1080), (1080, 1920)),
+                ((1080, 1920), (1280, 720), (1280, 720)),
+                ((1440, 1080), (1280, 720), (720, 960)),
+                ((1920, 864), (1280, 720), (576, 1280)),
+            ] {
+                let config = TranscodeConfig {
+                    from: VideoCodec::Jpeg,
+                    to: codec,
+                    width: bounds.0,
+                    height: bounds.1,
+                    fps: 15,
+                    bitrate_kbps: 2400,
+                    rotation: VideoRotation::Deg270,
+                };
+                let mut enc = VideoTranscoder::start_with_edge_limits(config).unwrap();
+                enc.push(&synthetic_test_jpeg(source.0, source.1, 0).unwrap())
+                    .unwrap();
+                enc.finish_input();
+                let frame = enc.recv().expect("encoded frame");
+                let mut dec = VideoTranscoder::start_with_edge_limits(TranscodeConfig {
+                    from: codec,
+                    to: VideoCodec::Jpeg,
+                    rotation: VideoRotation::Deg0,
+                    width: 1920,
+                    height: 1080,
+                    ..config
+                })
+                .unwrap();
+                dec.push(&frame.bytes).unwrap();
+                dec.finish_input();
+                let jpg = dec.recv().expect("decoded frame");
+                assert_eq!(
+                    jpeg_dimensions(&jpg.bytes),
+                    Some(expected),
+                    "{codec:?} {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ffmpeg_jpeg_to_hevc_to_jpeg_roundtrip_when_ffmpeg_available() {
         let caps = probe_video_capabilities();
         if !caps.can_transcode(VideoCodec::Jpeg, VideoCodec::H265)
@@ -1124,6 +1197,63 @@ mod tests {
             (240, 320),
             "expected 320x240 landscape rotated 90° CCW to 240x320"
         );
+    }
+
+    #[test]
+    fn edge_limits_downscales_same_codec_deg0_for_h264_and_hevc() {
+        let caps = probe_video_capabilities();
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            if !caps.can_reencode(VideoCodec::Jpeg, codec)
+                || !caps.can_reencode(codec, codec)
+                || !caps.can_reencode(codec, VideoCodec::Jpeg)
+            {
+                continue;
+            }
+            let mut src_enc = VideoTranscoder::start_with_edge_limits(TranscodeConfig {
+                from: VideoCodec::Jpeg,
+                to: codec,
+                width: 1280,
+                height: 720,
+                fps: 15,
+                bitrate_kbps: 1500,
+                rotation: VideoRotation::Deg270,
+            })
+            .unwrap();
+            src_enc
+                .push(&synthetic_test_jpeg(1280, 720, 0).unwrap())
+                .unwrap();
+            src_enc.finish_input();
+            let hd_portrait = src_enc.recv().expect("encoded HD portrait frame");
+
+            let mut down = VideoTranscoder::start_with_edge_limits(TranscodeConfig {
+                from: codec,
+                to: codec,
+                width: 640,
+                height: 480,
+                fps: 15,
+                bitrate_kbps: 500,
+                rotation: VideoRotation::Deg0,
+            })
+            .unwrap();
+            down.push(&hd_portrait.bytes).unwrap();
+            down.finish_input();
+            let sd_portrait = down.recv().expect("downscaled frame");
+
+            let mut dec = VideoTranscoder::start_with_edge_limits(TranscodeConfig {
+                from: codec,
+                to: VideoCodec::Jpeg,
+                width: 1920,
+                height: 1080,
+                fps: 15,
+                bitrate_kbps: 500,
+                rotation: VideoRotation::Deg0,
+            })
+            .unwrap();
+            dec.push(&sd_portrait.bytes).unwrap();
+            dec.finish_input();
+            let jpg = dec.recv().expect("decoded downscaled frame");
+            assert_eq!(jpeg_dimensions(&jpg.bytes), Some((360, 640)), "{codec:?}");
+        }
     }
 
     /// Push each frame only after the one before it came out, so a frame held until the next

@@ -30,6 +30,8 @@ test("calling stays disabled independently of open messaging and requires its ow
   const consultation = { enabled: true, realtime: { provider: "p" }, agentId: "a" };
   assert.equal(resolveWeChatCallsConfig({ voice: consultation })!.voice!.toolPolicy, "none");
   assert.equal(resolveWeChatCallsConfig({ voice: consultation })!.voice!.maxDurationSeconds, 3600);
+  assert.equal(resolveWeChatCallsConfig({ voice: { ...consultation, maxDurationSeconds: 86400 } })?.voice?.maxDurationSeconds, 86400);
+  assert.throws(() => resolveWeChatCallsConfig({ voice: { ...consultation, maxDurationSeconds: 86401 } }), /duration/);
   assert.equal(resolveWeChatCallsConfig({ voice: { ...consultation, allowConsultSessionPersistence: true } })!.voice!.toolPolicy, "safe-read-only");
   assert.equal(resolveWeChatCallsConfig({ voice: { ...consultation, allowConsultSessionPersistence: true, toolPolicy: "none" } })!.voice!.toolPolicy, "none");
   const cfg = configuration();
@@ -484,7 +486,7 @@ test("an answered call is summarized in its session, remembered for the contact'
     agent: {
       session: {
         resolveStorePath: () => "/synthetic/store",
-        getSessionEntry: ({ sessionKey }: { sessionKey: string }) => (sessionKey === parentKey ? { sessionId: "owner-session" } : undefined),
+        getSessionEntryAsync: async ({ sessionKey }: { sessionKey: string }) => (sessionKey === parentKey ? { sessionId: "owner-session" } : undefined),
       },
     },
     channel: {
@@ -588,7 +590,7 @@ test("a call placed from another agent's group session reports its summary there
           stores.push(agentId);
           return `/synthetic/${agentId}`;
         },
-        getSessionEntry: ({ sessionKey }: { sessionKey: string }) => (sessionKey === groupKey ? { sessionId: "group-session" } : undefined),
+        getSessionEntryAsync: async ({ sessionKey }: { sessionKey: string }) => (sessionKey === groupKey ? { sessionId: "group-session" } : undefined),
       },
     },
   } as unknown as PluginRuntime;

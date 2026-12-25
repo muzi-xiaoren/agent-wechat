@@ -36,6 +36,37 @@ pub(crate) fn retain_folded(
 }
 
 impl Core {
+    /// Chat rows from one page of saved sessions. `kind` is the caller's
+    /// reading of a chat ID.
+    pub(crate) fn thread_rows(
+        &self,
+        account: &str,
+        threads: &[wechat_profile::Thread],
+        generation: &str,
+        kind: impl Fn(&str) -> &'static str,
+    ) -> Result<Vec<Value>> {
+        let ids: Vec<_> = threads.iter().map(|t| t.username.clone()).collect();
+        let read_versions = self.store.read_versions(account, &ids)?;
+        let row = |thread: &wechat_profile::Thread| {
+            let id = &thread.username;
+            let read_version = read_versions.get(id).map_or("0", String::as_str);
+            Ok(json!({
+                "id": id,
+                "peerId": id,
+                "accountId": account,
+                "kind": kind(id),
+                "displayName": thread.label,
+                "unreadCount": thread.unread_count,
+                "markedUnread": thread.marked_unread(),
+                "badgeCount": thread.badge_count(),
+                "readStateVersion": Self::read_state_hash(id, generation, read_version)?,
+                "history": {"coverage": "partial", "localCount": null},
+                "version": generation,
+            }))
+        };
+        threads.iter().map(row).collect()
+    }
+
     /// Enrich only the returned page, using the same profile snapshot as its
     /// catalog rows. No network refresh, media retrieval or new stored records.
     pub(crate) fn thread_summaries(
@@ -129,6 +160,12 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// One line of plain text for a normalized message, as the chat list shows it.
+pub(crate) fn preview_text(message: &Value) -> String {
+    let summary = message_summary(message, None);
+    summary["text"].as_str().unwrap_or("Message").to_owned()
 }
 
 fn message_summary(message: &Value, sender_name: Option<&str>) -> Value {

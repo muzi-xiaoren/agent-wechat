@@ -323,6 +323,7 @@ pub(crate) async fn diagnose(
                 tls_cert_file: None,
                 tls_key_file: None,
                 session_renewal_seconds: None,
+                computer_name: wechat_core::Core::DEFAULT_COMPUTER_NAME.to_owned(),
             };
             (fallback, source, Some(err.to_string()))
         }
@@ -395,6 +396,7 @@ pub(crate) async fn diagnose(
                 tls_cert_file: None,
                 tls_key_file: None,
                 session_renewal_seconds: None,
+                computer_name: wechat_core::Core::DEFAULT_COMPUTER_NAME.to_owned(),
             };
             let (_, cs, br, trims) = inspect_folder(
                 &other_cfg,
@@ -3283,11 +3285,14 @@ Error: storage is already owned by another operation
         drop(store);
 
         // Also create a second daemon folder registering the exact same official profile path
-        let desktop_dir = home.join(".local/share/io.github.thisnick.agent-wechat/hub");
+        let env = Environment {
+            home: Some(home.to_path_buf()),
+            ..Default::default()
+        };
+        let desktop_dir = doctor_discovery::desktop_hub_dir(&env).unwrap();
         let desktop_store = wechat_store::Store::open(&desktop_dir).unwrap();
-        let _ = desktop_store
-            .attach_official_home("dup", &official_home)
-            .unwrap();
+        let attached = desktop_store.attach_official_home("dup", &official_home);
+        attached.unwrap();
         drop(desktop_store);
 
         // Overly broad token file permissions
@@ -3312,10 +3317,6 @@ Error: storage is already owned by another operation
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let occupied_addr = occupied.local_addr().unwrap();
 
-        let env = Environment {
-            home: Some(home.to_path_buf()),
-            ..Default::default()
-        };
         let overrides = Overrides {
             listen: Some(occupied_addr),
             ..Default::default()

@@ -3,6 +3,15 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy)]
+pub(super) struct ReadyMedia {
+    pub(super) endpoint: SocketAddr,
+    pub(super) key: [u8; 32],
+    pub(super) frames_per_packet: u8,
+    pub(super) merge_mode: bool,
+    pub(super) ack_preconnect: bool,
+}
+
 pub(super) fn host_reply(body: &[u8]) -> Vec<u8> {
     p::message(&[p::bytes(1, &[8, 0]), p::bytes(2, body)]).unwrap()
 }
@@ -28,6 +37,27 @@ pub(super) fn members(sequence: u32, own_member: u16, own_status: u32) -> Vec<u8
     ])
     .unwrap()
 }
+pub(super) fn peer_left_reply(status: u32) -> Result<Vec<u8>> {
+    let roster = p::message(&[
+        p::uint(1, ROOM),
+        p::uint(2, ROOM_KEY),
+        p::uint(3, 3),
+        p::bytes(4, &member(OWN, b"self-open", 3, 1)),
+        p::bytes(4, &member(PEER, b"peer-open", PEER_MEMBER, status)),
+    ])?;
+    let item = |kind, bytes: &[u8]| p::message(&[p::uint(1, kind), p::bytes(2, bytes)]);
+    let notify = p::message(&[
+        p::uint(3, ROOM),
+        p::uint(4, ROOM_KEY),
+        p::bytes(5, &item(10, &roster)?),
+    ])?;
+    let update = item(10002, &notify)?;
+    Ok(host_reply(&p::message(&[
+        p::bytes(1, &item(1, &update)?),
+        p::bytes(2, b"terminal"),
+    ])?))
+}
+
 pub(super) fn ack_reply_with_media(
     own_member: u16,
     own_status: u32,
@@ -100,6 +130,7 @@ pub(super) fn join_reply_with_media(
     media: Option<ReadyMedia>,
     video_mode: bool,
     unsupported_media: bool,
+    av_override: Option<&[u8]>,
 ) -> Vec<u8> {
     let format = (u64::from(media.map_or(2, |media| media.frames_per_packet)) << 8) | 6;
     let engine = p::message(&[
@@ -141,9 +172,18 @@ pub(super) fn join_reply_with_media(
     let strategy = p::message(&strategy_fields).unwrap();
     // Only the dedicated localhost fixture supplies a ready media endpoint,
     // except UnsupportedJoinMedia which sets av_status=1 so Join reaches
-    // profile_for_mode and fails with UnsupportedCallMedia before media starts.
-    let av_status = u64::from(media.is_some() || unsupported_media);
-    let av = p::message(&[
+    // profile_for_mode and fails with UnsupportedCallMedia before media starts,
+    // and video fixtures which exercise post-start camera SwitchAV with av_status=0.
+    // Signaling-only voice fixtures without a UDP peer use unsupported av_status=4
+    // so media_ready() stays false without attempting UDP check-in on port 6000.
+    let av_status = if media.is_some() || unsupported_media {
+        1
+    } else if video_mode {
+        0
+    } else {
+        4
+    };
+    let default_av = p::message(&[
         p::uint(3, 1),
         p::bytes(
             4,
@@ -155,6 +195,7 @@ pub(super) fn join_reply_with_media(
         ),
     ])
     .unwrap();
+    let av = av_override.unwrap_or(&default_av);
     wrapped_reply(
         3361,
         &p::message(&[
@@ -163,7 +204,7 @@ pub(super) fn join_reply_with_media(
             p::uint(3, u64::from(own_member)),
             p::bytes(4, &strategy),
             p::uint(8, if video_mode { 1 } else { 2 }),
-            p::bytes(9, &av),
+            p::bytes(9, av),
             p::uint(11, 99),
             p::bytes(12, b"join-cursor"),
             p::bytes(13, &members(2, own_member, 1)),

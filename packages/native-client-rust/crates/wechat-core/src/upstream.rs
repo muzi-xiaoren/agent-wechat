@@ -124,6 +124,15 @@ pub trait Upstream: Send + Sync {
             }
         )
     }
+    /// Pin or unpin one group message (CGI 11965), as the raw service reply.
+    fn group_pin_change_raw(
+        &self,
+        _state: &mut AccountState,
+        _room: &str,
+        _change: &wechat_protocol::GroupPinChange,
+    ) -> Result<Vec<u8>> {
+        bail!(unavailable(self.kind()))
+    }
     fn group_qr_code_raw(&self, _state: &mut AccountState, _room: &str) -> Result<Vec<u8>> {
         bail!(
             "{}",
@@ -147,11 +156,11 @@ pub trait Upstream: Send + Sync {
     ) -> Result<Vec<u8>> {
         bail!(unavailable(self.kind()))
     }
-    /// Upload a prepared JPEG as the account's own avatar via CGI 157.
+    /// Upload a prepared JPEG or PNG as the account's own avatar via CGI 157.
     fn upload_own_avatar(
         &self,
         _state: &mut AccountState,
-        _jpeg_bytes: &[u8],
+        _image_bytes: &[u8],
     ) -> Result<wechat_protocol::own_profile::UploadedAvatar> {
         bail!(unavailable(self.kind()))
     }
@@ -186,6 +195,24 @@ pub trait Upstream: Send + Sync {
         _state: &mut AccountState,
         _request: &wechat_protocol::webview_a8key::WebA8KeyRequest,
     ) -> Result<wechat_protocol::webview_a8key::WebA8KeyResponse> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Read a Mini Program's public information by AppID.
+    fn mini_program_info(
+        &self,
+        _state: &mut AccountState,
+        _app_id: &str,
+    ) -> Result<wechat_protocol::miniprogram::MiniProgramInfo> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Ask where to download the whole package of a Mini Program's released version.
+    fn mini_program_package_link(
+        &self,
+        _state: &mut AccountState,
+        _app_id: &str,
+        _version: u32,
+        _md5: &str,
+    ) -> Result<wechat_protocol::miniprogram::MiniProgramPackageLink> {
         bail!(unavailable(self.kind()))
     }
     fn group_detail_raw(&self, _state: &mut AccountState, _room: &str) -> Result<Vec<u8>> {
@@ -439,6 +466,15 @@ pub trait Upstream: Send + Sync {
     ) -> Result<wechat_protocol::favorites::FavoriteChangeReply> {
         bail!(unavailable(self.kind()))
     }
+    /// Star a Favorites item, or take its star away (CGI 14387). Sent once.
+    fn favorites_star(
+        &self,
+        _state: &mut AccountState,
+        _id: u32,
+        _starred: bool,
+    ) -> Result<wechat_protocol::favorites::FavoriteChangeReply> {
+        bail!(unavailable(self.kind()))
+    }
     /// Add a Favorites item (CGI 401). Sent once; a lost reply is an unknown
     /// outcome, and a repeat carries the same client ID.
     fn favorites_add(
@@ -651,6 +687,68 @@ pub trait Upstream: Send + Sync {
     ) -> Result<wechat_protocol::red_packets::RedPacketOpenReply> {
         bail!(unavailable(self.kind()))
     }
+    /// Create a reminder for one chat message and return its ID (CGI 525).
+    fn create_message_reminder(
+        &self,
+        _state: &mut AccountState,
+        _input: &wechat_protocol::message_reminders::MessageReminderInput,
+    ) -> Result<String> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Remove one message reminder by its ID (CGI 525).
+    fn remove_message_reminder(&self, _state: &mut AccountState, _id: &str) -> Result<()> {
+        bail!(unavailable(self.kind()))
+    }
+    /// List the message reminders that haven't fired yet (CGI 866).
+    fn message_reminders(
+        &self,
+        _state: &mut AccountState,
+    ) -> Result<Vec<wechat_protocol::message_reminders::PendingMessageReminder>> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Translate texts to another language (CGI 631).
+    fn translate_texts(
+        &self,
+        _state: &mut AccountState,
+        _items: &[wechat_protocol::msg_translate::TranslateTextInput],
+        _target_lang: &str,
+    ) -> Result<wechat_protocol::msg_translate::TranslateReply> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Detect the language of a text (CGI 15957).
+    fn detect_text_language(
+        &self,
+        _state: &mut AccountState,
+        _text: &str,
+    ) -> Result<wechat_protocol::msg_translate::TextLangDetectReply> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Ask whether WeChat has a voice note's text or wants its audio (CGI 546).
+    fn check_voice_trans(
+        &self,
+        _state: &mut AccountState,
+        _input: &wechat_protocol::voice_trans::VoiceTransInput,
+    ) -> Result<wechat_protocol::voice_trans::CheckVoiceReply> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Upload part of a voice note for transcription (CGI 547).
+    fn upload_voice_for_trans(
+        &self,
+        _state: &mut AccountState,
+        _input: &wechat_protocol::voice_trans::VoiceTransInput,
+        _start: u32,
+        _len: u32,
+    ) -> Result<wechat_protocol::voice_trans::UploadVoiceTransReply> {
+        bail!(unavailable(self.kind()))
+    }
+    /// Read the text recognised so far for a voice note (CGI 548).
+    fn get_voice_trans_result(
+        &self,
+        _state: &mut AccountState,
+        _voice_id: &str,
+    ) -> Result<wechat_protocol::voice_trans::VoiceTransResult> {
+        bail!(unavailable(self.kind()))
+    }
     /// Query a red packet's receipt totals and claim records (`qrydetailwxhb`, CGI 1585).
     fn query_red_packet_detail(
         &self,
@@ -780,6 +878,15 @@ pub trait Upstream: Send + Sync {
     ) -> Result<()> {
         bail!(unavailable(self.kind()))
     }
+    /// Tell other devices of this account that a conversation was marked
+    /// unread, or read without naming a message (`statusnotify`, CGI 251).
+    fn notify_session_mark(
+        &self,
+        _state: &mut AccountState,
+        _notification: &wechat_protocol::SessionMarkNotification,
+    ) -> Result<wechat_protocol::SessionReadReply> {
+        bail!(unavailable(self.kind()))
+    }
     /// Tell other devices of this account that Moments notices were read
     /// (`statusnotify`, CGI 251, opcode 7).
     fn notify_moment_notices_read(
@@ -829,6 +936,18 @@ pub trait Upstream: Send + Sync {
         let http = public_media_http(self)?;
         block_on(wechat_protocol::media::download_advertised_avatar_async(
             source, &*http,
+        ))
+    }
+    /// Download a contact's private remark image over verified HTTPS.
+    fn download_contact_remark_image(
+        &self,
+        _state: &mut AccountState,
+        address: &str,
+    ) -> Result<Vec<u8>> {
+        require_native(self.kind())?;
+        let http = public_media_http(self)?;
+        block_on(wechat_protocol::download_contact_remark_image_async(
+            address, &*http,
         ))
     }
     fn download_sticker(
@@ -936,10 +1055,23 @@ impl NativeUpstream {
         if let Ok(spawner) = wechat_protocol::transport::TokioSpawner::current() {
             transport = transport.with_spawner(std::sync::Arc::new(spawner));
         }
-        Ok(Self {
+        let upstream = Self {
             transport,
             public_http: Arc::new(NativeHttpTransport::new(DestinationPolicy::PublicOnly)?),
-        })
+        };
+        #[cfg(test)]
+        let upstream = upstream.refusing_connections();
+        Ok(upstream)
+    }
+
+    /// The same client without a network. See `test_network_guard`.
+    #[cfg(test)]
+    fn refusing_connections(mut self) -> Self {
+        let (streams, http) = crate::test_network_guard::refused();
+        self.transport.streams = streams;
+        self.transport.http = http.clone();
+        self.public_http = http;
+        self
     }
 }
 impl Upstream for NativeUpstream {
