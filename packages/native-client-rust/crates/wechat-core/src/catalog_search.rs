@@ -16,12 +16,11 @@
 //!
 //! Nothing is written: no index, no profile change, no sidecar copy.
 use crate::contact_sort::{derived_pinyin, non_empty, raw_text};
-use crate::runtime::contact_labels::{saved_label_ids, saved_label_names};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use pinyin::ToPinyin;
 use serde_json::Value;
 use std::collections::HashMap;
-use wechat_profile::{ListQuery, ProfileReader};
+use wechat_profile::ProfileReader;
 
 /// Fields consulted by the saved-catalog text search.
 const CATALOG_SEARCH_FIELDS: [&str; 7] = [
@@ -38,22 +37,42 @@ const CATALOG_SEARCH_FIELDS: [&str; 7] = [
 /// not in the returned row itself.
 pub(crate) type SearchKeys = HashMap<String, Vec<String>>;
 
-/// Split a user query into lowercased terms. Whitespace-separated terms are
-/// combined with AND semantics, so a nickname and a WeChat ID can be supplied
-/// together (for example `"Mira wxid_example"`). An empty query matches all.
+/// Fold full-width ASCII (`U+FF01..=U+FF5E` -> `U+0021..=U+007E`) and
+/// ideographic spaces (`U+3000` -> `' '`) alongside Unicode lowercasing so
+/// Chinese/mixed-width queries such as `"ＰＤＦ"` or `"１２３"` match ASCII
+/// text and vice versa.
+pub(crate) fn fold_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            other => other,
+        };
+        for lower in mapped.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+/// Split a user query into folded, lowercased terms. Whitespace-separated
+/// terms (including full-width spaces) are combined with AND semantics, so a
+/// nickname and a WeChat ID can be supplied together (for example
+/// `"Mira wxid_example"`). An empty query matches all.
 pub(crate) fn catalog_search_terms(search: Option<&str>) -> Vec<String> {
     search
         .map(|s| {
             s.split_whitespace()
-                .map(str::to_lowercase)
+                .map(fold_search_text)
                 .filter(|t| !t.is_empty())
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// True when every term is a case-insensitive substring of at least one
-/// searchable field or extra key. Single-term queries match any field;
+/// True when every term is a case- and width-insensitive substring of at least
+/// one searchable field or extra key. Single-term queries match any field;
 /// multiple terms may match different fields.
 pub(crate) fn catalog_item_matches(item: &Value, extra: &[String], terms: &[String]) -> bool {
     terms.is_empty()
@@ -61,91 +80,56 @@ pub(crate) fn catalog_item_matches(item: &Value, extra: &[String], terms: &[Stri
             CATALOG_SEARCH_FIELDS.iter().any(|key| {
                 item[*key]
                     .as_str()
-                    .is_some_and(|v| v.to_lowercase().contains(term.as_str()))
+                    .is_some_and(|v| fold_search_text(v).contains(term.as_str()))
             }) || extra.iter().any(|key| key.contains(term.as_str()))
         })
 }
 
-/// Read the extra search keys a first page of `kind` needs. Empty unless this
-/// is a contacts or groups search: a continuation reuses the saved view, and
-/// a listing without search reads nothing more.
+/// Read the extra search keys a first page of `rows` needs. Empty unless this
+/// is a groups search: a continuation reuses the saved view, a listing without
+/// search reads nothing more, and `contact_pages` searches contacts itself.
 pub(crate) fn search_keys(
     kind: &str,
     search: Option<&str>,
     continuation: bool,
+    rows: &[Value],
     reader: &ProfileReader,
 ) -> Result<SearchKeys> {
     if continuation || catalog_search_terms(search).is_empty() {
         return Ok(SearchKeys::new());
     }
     match kind {
-        "contacts" => contact_search_keys(reader),
-        "groups" => group_search_keys(reader),
+        "groups" => group_search_keys(rows, reader),
         _ => Ok(SearchKeys::new()),
     }
 }
 
-fn contact_search_keys(reader: &ProfileReader) -> Result<SearchKeys> {
-    let label_names: HashMap<u32, String> = saved_label_names(reader)
-        .into_iter()
-        .map(|(id, name)| (id, name.to_lowercase()))
+fn group_search_keys(rows: &[Value], reader: &ProfileReader) -> Result<SearchKeys> {
+    let group_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
         .collect();
-    let mut keys = SearchKeys::new();
-    let mut cursor = None;
-    loop {
-        let page = reader.contacts(&ListQuery {
-            limit: Some(200),
-            cursor: cursor.clone(),
-            search: None,
-        })?;
-        for contact in page.items.iter().filter(|c| !c.is_group) {
-            let fields = &contact.raw_fields;
-            let mut own = name_keys(
-                contact.nickname.as_deref(),
-                raw_text(fields, "quan_pin"),
-                raw_text(fields, "pin_yin_initial"),
-            );
-            own.extend(name_keys(
-                contact.remark.as_deref(),
-                raw_text(fields, "remark_quan_pin"),
-                raw_text(fields, "remark_pin_yin_initial"),
-            ));
-            own.extend(non_empty(raw_text(fields, "description")).map(str::to_lowercase));
-            let ids = saved_label_ids(contact);
-            own.extend(ids.iter().filter_map(|id| label_names.get(id)).cloned());
-            if !own.is_empty() {
-                keys.insert(contact.username.clone(), own);
-            }
-        }
-        match page.next_cursor {
-            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
-            Some(_) => bail!("invalid profile continuation"),
-            None => return Ok(keys),
-        }
-    }
-}
-
-fn group_search_keys(reader: &ProfileReader) -> Result<SearchKeys> {
-    Ok(reader
-        .contact_pinyin()?
-        .into_iter()
-        .filter(|(username, _)| username.ends_with("@chatroom"))
-        .filter_map(|(username, row)| {
-            let mut own = name_keys(
-                row.nick_name.as_deref(),
-                row.quan_pin.as_deref(),
-                row.pin_yin_initial.as_deref(),
-            );
-            own.extend(name_keys(
-                row.remark.as_deref(),
-                row.remark_quan_pin.as_deref(),
-                row.remark_pin_yin_initial.as_deref(),
-            ));
-            own.extend(non_empty(row.nick_name.as_deref()).map(str::to_lowercase));
-            own.extend(non_empty(row.remark.as_deref()).map(str::to_lowercase));
-            (!own.is_empty()).then_some((username, own))
-        })
-        .collect())
+    Ok(
+        crate::pagination::contact_pages::saved_groups(reader, &group_ids)?
+            .into_iter()
+            .filter_map(|(username, row)| {
+                let stored = |column| raw_text(&row.raw_fields, column);
+                let mut own = name_keys(
+                    row.nickname.as_deref(),
+                    stored("quan_pin"),
+                    stored("pin_yin_initial"),
+                );
+                own.extend(name_keys(
+                    row.remark.as_deref(),
+                    stored("remark_quan_pin"),
+                    stored("remark_pin_yin_initial"),
+                ));
+                own.extend(non_empty(row.nickname.as_deref()).map(fold_search_text));
+                own.extend(non_empty(row.remark.as_deref()).map(fold_search_text));
+                (!own.is_empty()).then_some((username, own))
+            })
+            .collect(),
+    )
 }
 
 /// The pinyin keys of one name: the stored full pinyin and initials, each
@@ -153,7 +137,11 @@ fn group_search_keys(reader: &ProfileReader) -> Result<SearchKeys> {
 /// empty and the name has Hanzi. A name without Hanzi derives nothing: its
 /// own text already matches, and joined words would match across spaces.
 /// Derivation takes each character's most common reading only.
-fn name_keys(name: Option<&str>, full: Option<&str>, initials: Option<&str>) -> Vec<String> {
+pub(crate) fn name_keys(
+    name: Option<&str>,
+    full: Option<&str>,
+    initials: Option<&str>,
+) -> Vec<String> {
     let Some(name) = non_empty(name) else {
         return Vec::new();
     };
@@ -179,10 +167,9 @@ fn name_keys(name: Option<&str>, full: Option<&str>, initials: Option<&str>) -> 
 }
 
 fn pinyin_key(value: &str) -> String {
-    value
+    fold_search_text(value)
         .chars()
         .filter(|ch| !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
         .collect()
 }
 

@@ -1,7 +1,7 @@
 ---
 title: 通话媒体 API
 description: 附加媒体 Socket，启动外发音轨，并在你拥有的通话中收发二进制 WXCM 帧。
-sourceHash: "c8e1b266f472"
+sourceHash: "44b3b33b5943"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -10,13 +10,13 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## 附加媒体并交换数据 \{#attach-and-exchange-media}
 
-1. 在[控制 Socket](/api/calls/#protocol-version) 上协商版本 3 或 4，认领通话，并等待 `call.state` 中 `"state": "connected"`。保持拥有该通话的控制 Socket 打开。
+1. 在[控制 Socket](/api/calls/#protocol-version) 上协商版本 3、4 或 5，认领通话，并等待 `call.state` 中 `"state": "connected"`。保持拥有该通话的控制 Socket 打开。
 2. 打开 `/v1/accounts/{account}/calls/{callId}/media`，使用 `calls` Bearer 令牌，或使用 `POST /v1/accounts/{account}/calls/tickets` 获取的票据（`"socket": "media"` 和 `callId`）。连接后五秒内，发送：
 
    ```json
    {
      "type": "media.attach",
-     "supportedProtocolVersions": [3, 4],
+     "supportedProtocolVersions": [3, 4, 5],
      "clientId": "CLIENT_ID",
      "ownerToken": "OWNER_TOKEN"
    }
@@ -24,14 +24,14 @@ import { Aside } from '@astrojs/starlight/components';
 
    使用控制 Socket 的 `hello` 中的 `clientId`，以及认领通话时 `command.result` 中的 `ownerToken`。切勿记录该令牌。
 
-   对于需要保持口型同步的合成音视频（协议版本 4），请添加 `"mediaSync": "shared_clock"`，还可以选择添加 `"maxSyncSkewMs": 400`（上限为 `1000`）。对匹配的音频帧和视频帧，请在 `timestampMicros` 中使用相同的单调微秒时钟打时间戳。对于实时麦克风和摄像头通话，请省略 `mediaSync`，使帧立即发出，不增加任何延迟。
+   对于需要保持口型同步的合成音视频（协议版本 4 或更新版本），请添加 `"mediaSync": "shared_clock"`，还可以选择添加 `"maxSyncSkewMs": 400`（上限为 `1000`）。对匹配的音频帧和视频帧，请在 `timestampMicros` 中使用相同的单调微秒时钟打时间戳。对于实时麦克风和摄像头通话，请省略 `mediaSync`，使帧立即发出，不增加任何延迟。
 
 3. 等待 `media.ready`。其中的 `sendTracks` 和 `receiveTracks` 列出可用的音轨。下面是一个节选示例，包含一条外发音频音轨：
 
    ```json
    {
      "type": "media.ready",
-     "protocolVersion": 4,
+     "protocolVersion": 5,
      "sendTracks": [
        {
          "media": "audio",
@@ -124,7 +124,7 @@ Daemon 不会报告已播放的内容，因此对方实际听到了被打断回�
 
 ## 静音、切换摄像头与打断 \{#mute-camera-toggle-and-interrupt}
 
-`call.mute`、`call.camera`、`call.clear_audio` 以及（协议版本 4 上的）`call.clear_video` 都通过控制 Socket 发送。每个成功的命令都会启动新的发送代际，并发出 `track.updated`。`call.clear_video` 保持 `active` 不变，并且还会在媒体 Socket 上发送 `video.keyframe_requested`：
+`call.mute`、`call.camera`、`call.clear_audio` 以及（协议版本 4 或更新版本上的）`call.clear_video` 都通过控制 Socket 发送。每个成功的命令都会启动新的发送代际，并发出 `track.updated`。`call.clear_video` 保持 `active` 不变，并且还会在媒体 Socket 上发送 `video.keyframe_requested`：
 
 ```json
 {
@@ -144,7 +144,8 @@ Daemon 不会报告已播放的内容，因此对方实际听到了被打断回�
 要在变更后恢复，请停止旧的生产者；如果新代际为激活状态，则为其发送 `track.start`，然后发送全新的帧。Daemon 会丢弃旧代际的帧，并拒绝未知的音轨 ID。
 
 <Aside title="使用提示">
-- 在发送 `call.clear_video` 或 `mediaSync` 之前，请检查 `hello.protocolVersion` 是否为 `4`。v3 版 Daemon 遇到它不认识的命令或字段时会关闭 Socket。
+- 在发送 `call.clear_video` 或 `mediaSync` 之前，请检查 `hello.protocolVersion` 是否为 `4` 或更高。v3 版 Daemon 遇到它不认识的命令或字段时会关闭 Socket。
+- 在协议版本 5 或更高版本上，外发视频音轨的 `format.rotationDegrees`（`0` 或 `90`）会告诉发送方使用哪种 `WXCM` 旋转，才能让压缩帧无需 Daemon 重新编码即可通过。Daemon 仍会旋转 `WXCM` 标志不同的帧，因此旧版客户端可以继续工作。
 - `flags` 中的旋转位告诉接收方如何旋转解码后的帧，因此解码器无需重启。
 - 当音频或视频到达的速度快于你读取的速度时，Daemon 会保留最新收到的帧。控制端读取过慢时，连接会被断开。
 - 失去拥有该通话的控制连接，会启动通话清理。

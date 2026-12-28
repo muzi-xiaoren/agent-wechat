@@ -100,7 +100,11 @@ const EXACT_MEDIA_ERROR_CODES: &[&str] = &[
     "sticker_frame_limit",
     "sticker_timing_invalid",
     "file_reservation_needs_review",
+    "file_upload_continue_expired",
+    "file_upload_reservation_rejected",
     "media_authorization_changed",
+    "media_source_missing",
+    "media_storage_full",
     "source_size_limit",
     "image_size_limit",
     "image_decode_limit",
@@ -143,9 +147,26 @@ pub(super) fn classified_chain_codes(error: &anyhow::Error) -> Vec<&'static str>
     codes
 }
 
+/// Whether `error` is a runtime-stop interruption (`media_worker_stopping`,
+/// `account_runtime_stopped`, or `AccountInterrupted::Stopped`) anywhere in
+/// its error chain. Callers must gate shutdown pausing on `core.stopping` so
+/// disconnect or logout fences keep their existing behavior.
+pub(super) fn is_stop_interruption(error: &anyhow::Error) -> bool {
+    wechat_error::codes::MEDIA_WORKER_STOPPING.is_in(error)
+        || wechat_error::codes::ACCOUNT_RUNTIME_STOPPED.is_in(error)
+        || wechat_protocol::AccountInterrupted::find(error)
+            == Some(wechat_protocol::AccountInterrupted::Stopped)
+}
+
 pub(crate) fn classify_error(error: &anyhow::Error) -> String {
     if wechat_error::codes::MEDIA_EXPIRED.is(error) {
         return wechat_error::codes::MEDIA_EXPIRED.as_str().into();
+    }
+    if wechat_error::codes::MEDIA_STORAGE_UNSAFE.is_in(error) {
+        return wechat_error::codes::MEDIA_STORAGE_UNSAFE.as_str().into();
+    }
+    if wechat_error::codes::MEDIA_STORAGE_FULL.is_in(error) {
+        return wechat_error::codes::MEDIA_STORAGE_FULL.as_str().into();
     }
     if wechat_error::codes::TRANSPORT_UNAVAILABLE.is(error) {
         return wechat_error::codes::TRANSPORT_UNAVAILABLE.as_str().into();
@@ -255,6 +276,14 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> String {
         return "transport_unavailable".into();
     }
     "media_processing_failed".into()
+}
+
+pub(super) fn is_storage_full_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+    })
 }
 
 fn classify_cdn_download_failure(
@@ -377,4 +406,17 @@ fn cdn_download_failure_detail(
         map.insert("actual".into(), json!(v));
     }
     serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_storage_unsafe_classifies_directly_and_when_wrapped() {
+        let direct = anyhow::anyhow!(codes::MEDIA_STORAGE_UNSAFE);
+        assert_eq!(classify_error(&direct), "media_storage_unsafe");
+        let wrapped = direct.context("cannot store media file");
+        assert_eq!(classify_error(&wrapped), "media_storage_unsafe");
+    }
 }

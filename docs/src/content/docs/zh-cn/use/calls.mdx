@@ -1,7 +1,7 @@
 ---
 title: 拨打和接听通话
 description: 检查通话可用性，拨打和接听单人或会议通话，并使用通话中的控制功能。
-sourceHash: "98be8145bf09"
+sourceHash: "2e46238c9672"
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -52,7 +52,7 @@ wx calls dial CONTACT_ID --video --camera off
 使用 `calls` 令牌打开控制 socket `GET /v1/accounts/{account}/calls/socket`，在五秒内发送 `call.hello`，然后拨号：
 
 ```json
-{ "type": "call.hello", "supportedProtocolVersions": [3, 4] }
+{ "type": "call.hello", "supportedProtocolVersions": [3, 4, 5] }
 { "type": "call.dial", "requestId": "dial-1", "callType": "voice",
   "target": { "kind": "direct", "contactId": "CONTACT_ID" } }
 ```

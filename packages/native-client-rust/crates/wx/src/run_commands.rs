@@ -483,13 +483,24 @@ async fn messages(
         MessageCommand::Sends { command } => sends(r, command).await?,
         MessageCommand::List {
             thread,
+            search,
+            kind,
             cursor,
             limit,
         } => {
+            let route = match thread {
+                Some(thread) => r.path(&format!("threads/{}/messages", encode(&thread)))?,
+                None => r.path("messages")?,
+            };
             let page = r
                 .get(&query(
-                    r.path(&format!("threads/{}/messages", encode(&thread)))?,
-                    &[("cursor", cursor), ("limit", limit.map(|v| v.to_string()))],
+                    route,
+                    &[
+                        ("search", search),
+                        ("kind", kind),
+                        ("cursor", cursor),
+                        ("limit", limit.map(|v| v.to_string())),
+                    ],
                 ))
                 .await?;
             output.messages(&page)?;
@@ -509,7 +520,7 @@ async fn messages(
             return Ok(None);
         }
         MessageCommand::Article(args) => {
-            article_cli::run(r, &args.id, output).await?;
+            article_cli::run(r, &args.id, args.item, output).await?;
             return Ok(None);
         }
         MessageCommand::Translate(args) => {
@@ -655,8 +666,11 @@ pub(crate) async fn dispatch(
             status
         }
         Command::Stickers { command } => stickers_cli::run(r, command).await?,
-        Command::Me { command } => me_cli::run(r, command).await?,
+        Command::Me { command } => {
+            return me_cli::run(r, command, output).await;
+        }
         Command::MiniProgram { command } => miniprogram_cli::run(r, command).await?,
+        Command::OfficialAccounts { command } => official_accounts_cli::run(r, command).await?,
         Command::Moments {
             command: moments_cli::MomentsCommand::Article { id },
         } => {
@@ -719,6 +733,7 @@ pub(crate) async fn dispatch(
             return messages(r, settings, command, output, count_send).await
         }
         Command::Tokens { command } => return tokens(r, command, output).await,
+        Command::Unsafe { command } => return unsafe_cli::run(r, command, output).await,
         Command::Events {
             command,
             after,

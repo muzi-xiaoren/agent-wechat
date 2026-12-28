@@ -1,4 +1,4 @@
-import type { MediaKind } from "@agent-wechat/shared";
+import { isClawBotChat, type MediaKind } from "@agent-wechat/shared";
 import { isMediaQuoteRefusalCode } from "./admission-errors.ts";
 import type { MediaOutbox, PendingMediaQuote, SendQuality } from "./media-outbox.ts";
 import { MAX_COMPOSER_ATTACHMENTS, reviewAttachments, type ReviewedAttachment, type AttachmentLimits } from "./composer-attachments.ts";
@@ -183,7 +183,8 @@ export async function sendAttachmentBatch(
   let quoteRefused = false;
   for (const item of batch.files) {
     const itemReply = pendingReply && isQuotableMediaAttachmentKind(item.kind) ? pendingReply : undefined;
-    const outcome = await outbox.send(batch.thread, item.file, item.kind, batch.quality, itemReply);
+    const itemQuality = item.kind === "video" && isClawBotChat(batch.thread) ? "normal" : batch.quality;
+    const outcome = await outbox.send(batch.thread, item.file, item.kind, itemQuality, itemReply);
     if (!itemReply) continue;
     if (outcome.status === "submitted") {
       pendingReply = undefined;

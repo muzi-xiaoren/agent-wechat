@@ -39,6 +39,7 @@ impl Core {
         if self.account_status(account)?["authenticated"] != true {
             bail!(codes::AUTH_REQUIRED);
         }
+        crate::runtime::clawbot_send::ensure_supported(request.destination(), false)?;
         let resolved = self.resolve_contact_card(account, &request).await?;
         let destination = request.destination().to_owned();
         self.queue_message_send(
@@ -69,7 +70,8 @@ impl Core {
             !target_username.is_empty()
                 && !target_username.ends_with("@openim")
                 && !target_username.ends_with("@kefu.openim")
-                && !target_username.ends_with("@stranger"),
+                && !target_username.ends_with("@stranger")
+                && !wechat_protocol::clawbot::is_clawbot_chat(&target_username),
             codes::UNSUPPORTED_CONTACT_CARD_TARGET
         );
 

@@ -128,6 +128,11 @@ test("source bounds follow kind and hub capabilities, including 80 MiB native fi
     attachmentSourceLimit("image"),
   );
   assert.equal(accountAttachmentLimits({ ...capabilities, mediaUploadMaxBytes: 64 * MiB }).file, 64 * MiB);
+  const clawBotLimits = accountAttachmentLimits(capabilities, "bot@weclaw");
+  assert.equal(clawBotLimits.file, 25 * MiB - 17);
+  assert.equal(clawBotLimits.video, 50 * MiB);
+  assert.throws(() => review("large.bin", 25 * MiB, clawBotLimits), /file source limit is just under 25 MiB/);
+  assert.equal(review("small.bin", 25 * MiB - 17, clawBotLimits)[0].kind, "file");
 });
 
 const data = (files = [], types = ["Files"]) => ({

@@ -24,6 +24,7 @@ export const TAG_MAX_CHARS = 28;
 
 export type FavoriteFilterId =
   | "all"
+  | "starred"
   | "note"
   | "link"
   | "media"
@@ -41,6 +42,7 @@ export type FavoriteFilterId =
 
 export const FAVORITE_FILTER_PILLS: readonly FavoriteFilterId[] = [
   "all",
+  "starred",
   "note",
   "link",
   "media",
@@ -61,13 +63,19 @@ const MEDIA_TYPES = new Set<FavoriteType>(["image", "video", "sight"]);
 
 /** Returns the server-side `type` query parameter for a sidebar filter pill, or `undefined` when unfiltered. */
 export function apiTypeForFilter(filter: FavoriteFilterId): FavoriteType | undefined {
-  if (filter === "all" || filter === "media") return undefined;
+  if (filter === "all" || filter === "starred" || filter === "media") return undefined;
   return filter;
 }
 
-/** Client-side filter check matching both server-filtered pills and the grouped `media` pill. */
-export function matchesFavoriteFilter(item: Pick<FavoriteSummary, "type">, filter: FavoriteFilterId): boolean {
+/** Returns the server-side `starred` query parameter for a sidebar filter pill, or `undefined` when unfiltered. */
+export function apiStarredForFilter(filter: FavoriteFilterId): boolean | undefined {
+  return filter === "starred" ? true : undefined;
+}
+
+/** Client-side filter check matching server-filtered pills (`type`, `starred`) and the grouped `media` pill. */
+export function matchesFavoriteFilter(item: Pick<FavoriteSummary, "type" | "starred">, filter: FavoriteFilterId): boolean {
   if (filter === "all") return true;
+  if (filter === "starred") return item.starred === true;
   if (filter === "media") return MEDIA_TYPES.has(item.type);
   return item.type === filter;
 }
@@ -82,6 +90,7 @@ export function parseFavoriteRouteId(value: string | null | undefined): number |
 export function favoriteFilterLabel(filter: FavoriteFilterId): string {
   const labels: Record<FavoriteFilterId, string> = {
     all: t("favorites.filterAll"),
+    starred: t("favorites.filterStarred"),
     note: t("favorites.filterNotes"),
     link: t("favorites.filterLinks"),
     media: t("favorites.filterMedia"),
@@ -368,35 +377,6 @@ export function favoriteDisplaySubtitle(item: FavoriteSummary, detail?: Favorite
   const attachment = detail?.dataItems.find((entry) => !isNoteBodyDataItem(entry) && entry.size != null && entry.size > 0);
   if (attachment?.size != null) return fileSize(attachment.size);
   return "";
-}
-
-export function matchesLocalSearch(item: FavoriteSummary, rawQuery: string, detail?: Favorite | null): boolean {
-  const query = rawQuery.trim().toLowerCase();
-  if (!query) return true;
-  const parts: (string | null | undefined)[] = [
-    item.title,
-    item.description,
-    item.source.from,
-    item.source.chat,
-    ...item.tags.map((tag) => tag.name),
-    favoriteTypeLabel(item.type),
-  ];
-  if (detail) {
-    const channels = detail.channels;
-    parts.push(
-      detail.link?.title,
-      detail.link?.description,
-      detail.link?.url,
-      detail.location?.poiName,
-      detail.location?.label,
-      channels?.author,
-      channels?.description,
-    );
-    if (detail.type === "note") parts.push(noteBodyText(detail));
-    for (const data of detail.dataItems) parts.push(data.title, data.description);
-    for (const msg of detail.chatHistory ?? []) parts.push(msg.senderName, msg.description);
-  }
-  return parts.some((part) => typeof part === "string" && part.toLowerCase().includes(query));
 }
 
 /** Format Favorites cloud quota bytes cleanly (e.g. `128 MB`, `2 GB`). */

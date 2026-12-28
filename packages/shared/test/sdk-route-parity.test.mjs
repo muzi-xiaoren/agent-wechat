@@ -16,6 +16,22 @@ const REVISION = "0".repeat(64);
 /** Routes the SDK has no method for, each with the reason. Keep this short. */
 const NOT_IN_SDK = {
   "POST /v1/accounts/{a}/disconnect": "The same action as POST /v1/accounts/{a}/auth/disconnect, which disconnect() uses.",
+  "POST /v1/accounts/{a}/unsafe/rpc":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "GET /v1/accounts/{a}/unsafe/pushes/stream":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "GET /v1/accounts/{a}/unsafe/pushes":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "GET /v1/accounts/{a}/unsafe/pushes/{id}":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "POST /v1/accounts/{a}/unsafe/pushes/{id}/ack":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "GET /v1/accounts/{a}/unsafe/messages/{id}/raw":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "POST /v1/accounts/{a}/unsafe/projections/messages":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
+  "DELETE /v1/accounts/{a}/unsafe/projections/{id}":
+    "Opt-in unsupported escape hatch; intentionally omitted from NativeWeChatClient so client-ui and OpenClaw callers cannot reach it.",
 };
 
 /** Prototype members that are not API calls: transport and shared helpers. */
@@ -51,6 +67,10 @@ const CALLS = {
   updateOwnCover: (c) => c.updateOwnCover(A, new Uint8Array([0xff, 0xd8, 0xff]), { contentType: "image/jpeg", offset: 0 }),
   ownQrCode: (c) => [c.ownQrCode(A), c.ownQrCode(A, { style: "colorful" })],
   resetOwnQrCode: (c) => [c.resetOwnQrCode(A), c.resetOwnQrCode(A, { style: "classic" })],
+  ownTextStatus: (c) => c.ownTextStatus(A),
+  setOwnTextStatus: (c) => c.setOwnTextStatus(A, { iconId: "1011", text: "test", visibility: { kind: "only_me" } }, KEY),
+  clearOwnTextStatus: (c) => c.clearOwnTextStatus(A),
+  textStatusIcons: (c) => c.textStatusIcons(A),
   createAccount: (c) => c.createAccount("new"),
   removeAccount: (c) => c.removeAccount(A, A),
   updateAccount: (c) => c.updateAccount(A, { alias: "a" }),
@@ -88,7 +108,7 @@ const CALLS = {
   lookupContacts: (c) => c.lookupContacts(A, ["u"]),
   searchContacts: (c) => c.searchContacts(A, "q"),
   contactRequests: (c) => c.contactRequests(A),
-  favorites: (c) => c.favorites(A),
+  favorites: (c) => [c.favorites(A), c.favorites(A, { starred: true, limit: 20 })],
   favorite: (c) => c.favorite(A, 1),
   favoriteArticle: (c) => c.favoriteArticle(A, 1),
   favoriteChannelsMediaContent: (c) => c.favoriteChannelsMediaContent(A, 1, "thumb"),
@@ -157,7 +177,18 @@ const CALLS = {
   syncGroups: (c) => c.syncGroups(A),
   messages: (c) => c.messages(A, "t"),
   message: (c) => c.message(A, "m"),
-  messageArticle: (c) => c.messageArticle(A, "m"),
+  messageArticle: (c) => [c.messageArticle(A, "m"), c.messageArticle(A, "m", { item: 1 })],
+  officialAccounts: (c) => c.officialAccounts(A, { kind: "subscription", limit: 10 }),
+  officialAccount: (c) => c.officialAccount(A, "gh_demo"),
+  refreshOfficialAccount: (c) => c.refreshOfficialAccount(A, "gh_demo"),
+  officialAccountsFeed: (c) => c.officialAccountsFeed(A, { accountId: "gh_demo", search: "trail", limit: 10 }),
+  searchOfficialAccounts: (c) => c.searchOfficialAccounts(A, "demo"),
+  followOfficialAccount: (c) => c.followOfficialAccount(A, { id: "gh_demo" }, KEY),
+  unfollowOfficialAccount: (c) => c.unfollowOfficialAccount(A, "gh_demo"),
+  setOfficialAccountStarred: (c) => c.setOfficialAccountStarred(A, "gh_demo", true),
+  officialAccountMenu: (c) => c.officialAccountMenu(A, "gh_demo"),
+  clickOfficialAccountMenu: (c) => c.clickOfficialAccountMenu(A, "gh_demo", { buttonId: 10, key: "k_help" }, KEY),
+  officialAccountNotices: (c) => c.officialAccountNotices(A, "gh_demo"),
   miniProgram: (c) => c.miniProgram(A, "wx0123456789abcdef"),
   miniProgramPackage: (c) => c.miniProgramPackage(A, "wx0123456789abcdef", 7),
   searchMessages: (c) => c.searchMessages(A, { query: "q" }),

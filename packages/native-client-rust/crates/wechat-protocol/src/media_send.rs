@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-fn clean(s: &str, max: usize) -> Result<&[u8]> {
+pub(crate) fn clean(s: &str, max: usize) -> Result<&[u8]> {
     ensure!(
         !s.is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control()),
         "Invalid media text"
@@ -24,7 +24,7 @@ fn hex32(value: &str) -> Result<String> {
     );
     Ok(value.to_ascii_lowercase())
 }
-fn descriptor(v: &UploadedMedia, kind: MediaQuality) -> Result<()> {
+pub(crate) fn descriptor(v: &UploadedMedia, kind: MediaQuality) -> Result<()> {
     descriptor_bound(v, kind, 25 * 1024 * 1024)
 }
 fn descriptor_bound(v: &UploadedMedia, kind: MediaQuality, max_bytes: usize) -> Result<()> {

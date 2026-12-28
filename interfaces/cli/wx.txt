@@ -532,9 +532,11 @@ wx favorites download --wait | takes <SECONDS>, default 60 | Seconds to wait for
 wx favorites download <FAVORITE_ID> | position 1, required, repeatable | One or more favorite IDs from wx favorites list
 wx favorites get | - | Get one favorite with the fields of its type. Starred is unknown (null with --json) while it is pending, or when its stored copy doesn't say
 wx favorites get <ID> | position 1, required | Favorite ID from favorites list
-wx favorites list | - | List favorites, newest change first, and start reading changes from WeChat in the background. Starred is unknown (null with --json) while a favorite is pending, or when its stored copy doesn't say
+wx favorites list | - | List favorites, newest change first, or search saved favorites locally with --search without syncing from WeChat. Without --search, listing the first page starts reading changes from WeChat in the background. Starred is unknown (null with --json) while a favorite is pending, or when its stored copy doesn't say
 wx favorites list --cursor | takes <CURSOR> | Continue from the nextCursor of the previous page
 wx favorites list --limit | takes <LIMIT> | How many favorites to show, from 1 to 200 (default 50)
+wx favorites list --search | takes <TEXT> | Search only saved favorites on this computer without syncing from WeChat (whitespace-separated terms must all match)
+wx favorites list --starred | switch | Only starred favorites. Items whose star status is unknown are left out
 wx favorites list --tag | takes <TAG> | Only favorites with this tag, by name or ID
 wx favorites list --type | takes <TYPE> | Only favorites of this type, such as text, image, link, file, location or chat_history
 wx favorites media | - | Retrieve one favorite attachment, note body, or Channels cover/video, or report its availability
@@ -725,6 +727,21 @@ wx me set --nickname | takes <NICKNAME> | New display nickname (non-empty, up to
 wx me set --pat-suffix | takes <PAT_SUFFIX> | New pat / "Tickle" suffix (up to 16 UTF-8 bytes)
 wx me set --province | takes <PROVINCE> | New region province or state
 wx me set --signature | takes <SIGNATURE> | New personal signature ("What's Up", up to 60 half-width units)
+wx me status | - | View, set, clear, or list icons for the account's 24-hour personal status
+wx me status clear | - | End the currently active 24-hour status (no-op when none is active)
+wx me status get | - | Show the account's currently active 24-hour status and who can see it
+wx me status icons | - | List active status icons grouped by category from WeChat
+wx me status set | - | Publish or replace the account's 24-hour status with explicit visibility
+wx me status set --everyone | switch | Show the status to all contacts allowed by your privacy settings
+wx me status set --hidden-from | takes <WXID>, repeatable | Hide the status from this contact WeChat ID; repeat for more contacts
+wx me status set --hidden-from-label | takes <ID>, repeatable | Hide the status from contacts with this label ID (from `wx contacts labels list`); repeat for more labels
+wx me status set --icon | required, takes <ID> | Active status icon ID from `wx me status icons` (for example `1011` or `userdefine`)
+wx me status set --icon-label | takes <LABEL> | Display label for the icon (required when `--icon userdefine`)
+wx me status set --idempotency-key | takes <KEY> | Use a fresh key for each new status; reuse a key only when retrying the same publish
+wx me status set --only-me | switch | Show the status only to you
+wx me status set --visible-to | takes <WXID>, repeatable | Show the status only to this contact WeChat ID; repeat for more contacts
+wx me status set --visible-to-label | takes <ID>, repeatable | Show the status only to contacts with this label ID (from `wx contacts labels list`); repeat for more labels
+wx me status set <TEXT> | position 1 | Optional status text (up to 2000 half-width units; omit for an icon-only status)
 wx media-jobs | - | Inspect, cancel or retry media jobs: file, image, video and voice sends, downloads and sticker work
 wx media-jobs cancel | - | Ask a media job to stop
 wx media-jobs cancel <ID> | position 1, required | Job ID, starting with job_, printed by a file, image, video or voice send, a download or a sticker command
@@ -740,6 +757,7 @@ wx media-jobs retry <ID> | position 1, required | Job ID, starting with job_, pr
 wx media-jobs status | hidden alias | Alias of wx media-jobs get
 wx messages | - | Read or send messages and retrieve their attachments
 wx messages article | - | Print the Official Account article a message links to, as Markdown. The daemon fetches the page with the account's web session; only mp.weixin.qq.com links are read
+wx messages article --item | takes <ITEM>, default 0 | Zero-based article index within a multi-article Official Account push (0 is the cover article)
 wx messages article <ID> | position 1, required | Message ID from wx messages list (the id field)
 wx messages download | - | Download one or more stored messages as a raw file, ZIP archive or extracted directory
 wx messages download --cached-only | switch | Use only rendered text and copies the daemon has already saved; never start a transfer
@@ -773,10 +791,12 @@ wx messages forward <TO_CHAT> | position 1, required | Destination chat ID from 
 wx messages get | - | Show a message by local ID, optionally qualified by chat
 wx messages get <ID> | position 2 | Message ID from wx messages list, checked to belong to the chat
 wx messages get <THREAD_OR_ID> | position 1, required | Message ID, or the chat ID when a message ID follows
-wx messages list | - | List messages in a chat
+wx messages list | - | List messages in a chat, or search messages across every chat when no chat ID is given
 wx messages list --cursor | takes <CURSOR> | Continue from the next-page cursor of the previous result
+wx messages list --kind | takes <KIND>, values direct|group|system | Only list messages from chats of this kind when no chat ID is given: direct, group or system
 wx messages list --limit | takes <LIMIT> | Return at most this many items
-wx messages list <THREAD> | position 1, required | Chat ID from wx chats list
+wx messages list --search | takes <SEARCH> | Only list messages matching this text; repeat it with --cursor to scan older history
+wx messages list <THREAD> | position 1 | Chat ID from wx chats list. Omit to search or list across every chat in the account
 wx messages media | - | Retrieve a message attachment or report its availability
 wx messages media --cached-only | switch | Use only a copy the daemon has already saved; never start a download
 wx messages media --detach | switch | Return as soon as the work is queued instead of waiting for it
@@ -917,12 +937,13 @@ wx moments get --refresh | switch | Read the post from WeChat again even when it
 wx moments get <ID> | position 1, required | Post ID from wx moments list
 wx moments like | - | Like a post. Liking a post you already like changes nothing
 wx moments like <ID> | position 1, required | Post ID from wx moments list
-wx moments list | - | List the Moments feed, or one person's album, newest first
+wx moments list | - | List the Moments feed, or one person's album, newest first, or search saved Moments locally with --search without contacting WeChat
 wx moments list --author | takes <AUTHOR> | List this WeChat ID's album (your own included) instead of the feed
 wx moments list --before | takes <BEFORE> | Continue below this post ID: the previous page's `next`
 wx moments list --limit | takes <LIMIT> | Return at most this many posts (1-100, default 20)
 wx moments list --pinned | switch | List only the posts this person pinned to the top of their album
 wx moments list --refresh | switch | Read this page from WeChat again even when its posts are stored (the first page always is)
+wx moments list --search | takes <TEXT> | Search only saved Moments on this computer without contacting WeChat (whitespace-separated terms must all match)
 wx moments media | - | Save one photo or video of a post to a new file
 wx moments media --output | required, takes <OUTPUT>, short -o | File to create; an existing file is never replaced
 wx moments media --thumb | switch | Save the thumbnail (a video's cover) instead of the photo or video
@@ -968,6 +989,53 @@ wx moments unlike | - | Take your like of a post back
 wx moments unlike <ID> | position 1, required | Post ID from wx moments list
 wx moments unpin | - | Take the pin of one of your own posts away
 wx moments unpin <ID> | position 1, required | Post ID from wx moments list
+wx official-accounts | - | List followed Official Accounts, inspect or refresh profiles, and read their article feed
+wx official-accounts feed | - | Read saved Official Account article pushes in newest-first order, including every item in multi-article pushes
+wx official-accounts feed --account-id | takes <ACCOUNT_ID> | Show only pushes from this Official Account username
+wx official-accounts feed --cursor | takes <CURSOR> | Continuation cursor from the previous page's nextCursor
+wx official-accounts feed --limit | takes <LIMIT> | Maximum number of pushes to return (1 to 200)
+wx official-accounts feed --search | takes <SEARCH>, alias --q | Local text search over saved article titles, digests, URLs and publisher names or pinyin (also accepts --q)
+wx official-accounts follow | - | Follow an Official Account by direct ID (gh_...) or by --target-ref from `search`
+wx official-accounts follow --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts follow --idempotency-key | takes <IDEMPOTENCY_KEY> | Stable idempotency key for this follow request. Generated automatically if omitted
+wx official-accounts follow --target-ref | takes <TARGET_REF> | Opaque targetRef returned by `wx official-accounts search`
+wx official-accounts follow --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts follow <ID> | position 1 | Direct Official Account username (for example gh_...). Omit when passing --target-ref
+wx official-accounts get | - | Show one followed Official Account's profile, flags and menu summary
+wx official-accounts get <ID> | position 1, required | Official Account username (for example gh_... or weixin)
+wx official-accounts list | - | List followed Official Accounts from the saved profile
+wx official-accounts list --cursor | takes <CURSOR> | Continuation cursor from the previous page's nextCursor
+wx official-accounts list --kind | takes <KIND>, values subscription|service|other | Filter by Official Account category
+wx official-accounts list --limit | takes <LIMIT> | Maximum number of accounts to return (1 to 200)
+wx official-accounts list --q | takes <Q>, alias --search | Filter locally by text or Chinese pinyin matching name, remark, alias, ID, intro or verification info (also accepts --search)
+wx official-accounts list --starred | switch | Show only starred Official Accounts
+wx official-accounts menu | - | Show an Official Account's custom menu, or click one of its menu buttons
+wx official-accounts menu <ID> | position 1, required | Official Account username to inspect
+wx official-accounts menu click | - | Click a custom menu button (`type: click`) on a followed Official Account
+wx official-accounts menu click --button-id | required, takes <BUTTON_ID> | Server-assigned button ID from `wx official-accounts menu <ID>`
+wx official-accounts menu click --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts menu click --idempotency-key | takes <IDEMPOTENCY_KEY> | Stable idempotency key for this click request. Generated automatically if omitted
+wx official-accounts menu click --key | required, takes <KEY> | Event key of the click button from `wx official-accounts menu <ID>`
+wx official-accounts menu click --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts menu click <ID> | position 1, required | Official Account username
+wx official-accounts notices | - | Read subscribe-message notification settings for a saved Official Account (read-only)
+wx official-accounts notices <ID> | position 1, required | Official Account username to query
+wx official-accounts refresh | - | Fetch the latest public attributes and menu metadata for one followed Official Account from WeChat
+wx official-accounts refresh <ID> | position 1, required | Official Account username (for example gh_... or weixin)
+wx official-accounts search | - | Search for an Official Account by exact public WeChat ID or alias
+wx official-accounts search <QUERY> | position 1, required | Exact public WeChat ID or alias to look up
+wx official-accounts star | - | Star a followed Official Account so it sorts at the top of the list
+wx official-accounts star --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts star --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts star <ID> | position 1, required | Official Account username to star
+wx official-accounts unfollow | - | Unfollow a saved Official Account while keeping local chat history
+wx official-accounts unfollow --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts unfollow --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts unfollow <ID> | position 1, required | Official Account username to unfollow
+wx official-accounts unstar | - | Remove the star from a followed Official Account
+wx official-accounts unstar --detach | switch | Return the queued operation immediately without waiting
+wx official-accounts unstar --wait | takes <WAIT>, default 30 | Seconds to wait for the operation to finish (0 returns immediately)
+wx official-accounts unstar <ID> | position 1, required | Official Account username to unstar
 wx operations | hidden alias | Alias of wx account-operations
 wx profile | hidden alias | Alias of wx profiles
 wx profiles | - | Register and read stopped local WeChat profiles
@@ -1190,4 +1258,65 @@ wx tokens revoke <ID> | position 1, required | Token ID from wx tokens list
 wx transfers | - | List transfers still waiting for their receiver
 wx transfers list | - | List transfers still waiting for their receiver, newest first, with each transfer's request message
 wx transfers list --direction | takes <DIRECTION>, values sent|received | Only transfers you sent, or only those sent to you
+wx unsafe | hidden | UNSUPPORTED: Opt-in unsafe protocol escape hatches (disabled by default; set schemaVersion = 1 and allowUnsafeProtocol = true in ~/.config/agent-wechat/server/config.toml, $XDG_CONFIG_HOME/agent-wechat/server/config.toml, or --server-config / AGENT_WECHAT_SERVER_CONFIG, with dedicated unsafe-* scopes)
+wx unsafe message-raw | - | UNSUPPORTED: Read raw stored XML/content for one saved non-call message
+wx unsafe message-raw --out-file | takes <PATH> | Write raw stored content bytes to a private (0600) file instead of printing to stdout
+wx unsafe message-raw --out-format | takes <OUT_FORMAT>, default text, values text|base64|hex | Encoding used when printing raw content to stdout (text, base64 or hex; default text)
+wx unsafe message-raw <MESSAGE_ID> | position 1, required | Public message ID to read raw stored content for
+wx unsafe project | - | UNSUPPORTED: Save or undo a local message projection in the official profile
+wx unsafe project message | - | UNSUPPORTED: Save one outgoing or incoming message locally into the official profile
+wx unsafe project message --content | takes <TEXT> | Inline UTF-8 message content or XML (max 4 MiB)
+wx unsafe project message --content-file | takes <PATH> | Read UTF-8 stored message content or XML from a local regular file (recommended; max 4 MiB)
+wx unsafe project message --create-time | required, takes <CREATE_TIME> | Message creation time in Unix seconds (positive integer)
+wx unsafe project message --direction | required, takes <DIRECTION>, values outgoing|incoming | Whether this message is outgoing or incoming
+wx unsafe project message --sender | takes <SENDER> | Sender username (optional for outgoing and 1:1 incoming; required for incoming group messages except type 10000)
+wx unsafe project message --server-id | required, takes <SERVER_ID> | Non-zero WeChat server message ID (unsigned 64-bit decimal)
+wx unsafe project message --source | takes <XML> | Optional inline `<msgsource>` XML (max 64 KiB)
+wx unsafe project message --source-file | takes <PATH> | Read optional raw `<msgsource>` XML from a local regular file (max 64 KiB)
+wx unsafe project message --source-push | takes <SOURCE_PUSH> | Optional push ID (`push_...`) tying this projection to an unrecognized push for idempotent replays
+wx unsafe project message --summary | takes <SUMMARY>, default  | Chat-list preview summary (max 64 KiB; defaults from content/XML when omitted)
+wx unsafe project message --type | required, takes <MESSAGE_TYPE> | Stored WeChat message type (`1, 3, 34, 42, 43, 47, 48, 49, 66, 67, 10000`)
+wx unsafe project message --yes | switch | Confirm that you understand local profile writes cannot be undone without a backup once superseded or copied
+wx unsafe project message <THREAD_ID> | position 1, required | Target chat ID (`wxid_...`, `...@chatroom`, `gh_...`, `...@openim`, etc.)
+wx unsafe project undo | - | UNSUPPORTED: Undo one active local message projection (never recalls on WeChat)
+wx unsafe project undo --yes | switch | Confirm that you want to remove this locally projected message row
+wx unsafe project undo <PROJECTION_ID> | position 1, required | Unsafe projection ID (`uproj_...`) returned by `wx unsafe project message`
+wx unsafe pushes | - | UNSUPPORTED: Stream, list, inspect, acknowledge, or replay unrecognized non-call pushes from the sidecar inbox
+wx unsafe pushes ack | - | UNSUPPORTED: Explicitly and idempotently mark one unrecognized live push handled
+wx unsafe pushes ack --outcome | takes <OUTCOME>, default handled, values handled|projected|ignored | Outcome to record on the push (handled, projected, or ignored; default handled)
+wx unsafe pushes ack <PUSH_ID> | position 1, required | Live push ID (`push_...`)
+wx unsafe pushes get | - | UNSUPPORTED: Decrypt and read the raw bytes of one unrecognized push without acknowledging it
+wx unsafe pushes get --out-file | takes <PATH> | Write raw push bytes to a private (0600) file instead of printing to stdout
+wx unsafe pushes get --out-format | takes <OUT_FORMAT>, default base64, values base64|hex | Encoding used when printing raw bytes to stdout (base64 or hex; default base64)
+wx unsafe pushes get <PUSH_ID> | position 1, required | Push ID (`push_...` or `retained_...`)
+wx unsafe pushes list | - | UNSUPPORTED: List unrecognized non-call push metadata from the sidecar inbox (never prints raw bytes)
+wx unsafe pushes list --cursor | takes <CURSOR> | Pagination cursor from a previous listing (`nextCursor`)
+wx unsafe pushes list --include-retained | switch | Also list read-only pre-switch retained skipped controls
+wx unsafe pushes list --limit | takes <LIMIT>, default 100 | Maximum number of live inbox items to return (1..=512; default 100)
+wx unsafe pushes list --state | takes <STATE>, default pending, values pending|handled|all | Filter by state (pending, handled, or all; default pending)
+wx unsafe pushes listen | - | UNSUPPORTED: Stream unrecognized pushes and run your local program directly for each one (no shell)
+wx unsafe pushes listen --allow-concurrent | switch | Allow running alongside another local `wx unsafe pushes listen` process for the same daemon and account
+wx unsafe pushes listen --inherit-token-env | switch | Keep AGENT_WECHAT_TOKEN and AGENT_WECHAT_TOKEN_FILE in the child handler's environment
+wx unsafe pushes listen --max-retries | takes <MAX_RETRIES>, default 5 | Maximum retries after an initial handler failure before moving on (0..=20; default 5)
+wx unsafe pushes listen --once | switch | Process all currently pending pushes (including retries) and exit once caught up
+wx unsafe pushes listen --timeout | takes <TIMEOUT>, default 30 | Per-invocation handler timeout in seconds (1..=600; default 30)
+wx unsafe pushes listen <COMMAND> | position 1, required, repeatable | Program and arguments to run directly without a shell (precede with `--`)
+wx unsafe pushes replay | - | UNSUPPORTED: Fetch one push and run your local program on it once (no shell), acknowledging on exit 0
+wx unsafe pushes replay --inherit-token-env | switch | Keep AGENT_WECHAT_TOKEN and AGENT_WECHAT_TOKEN_FILE in the child handler's environment
+wx unsafe pushes replay --timeout | takes <TIMEOUT>, default 30 | Handler timeout in seconds (1..=600; default 30)
+wx unsafe pushes replay <COMMAND> | position 2, required, repeatable | Program and arguments to run directly without a shell (precede with `--`)
+wx unsafe pushes replay <PUSH_ID> | position 1, required | Push ID (`push_...`)
+wx unsafe rpc | - | UNSUPPORTED: Send a raw authenticated short-link request on the active session with no blocklist
+wx unsafe rpc --base-request-scene | takes <BASE_REQUEST_SCENE> | Scene number placed inside the prepended BaseRequest (requires --prepend-base-request; default 0)
+wx unsafe rpc --body-base64 | takes <BASE64> | Standard base64-encoded request payload bytes (max 512 KiB decoded)
+wx unsafe rpc --body-file | takes <PATH> | Read raw request payload bytes from a local regular file (recommended over inline flags; max 512 KiB)
+wx unsafe rpc --body-hex | takes <HEX> | Hexadecimal-encoded request payload bytes (max 512 KiB decoded)
+wx unsafe rpc --cgi | required, takes <CGI> | Non-zero WeChat command number for the authenticated short-link envelope
+wx unsafe rpc --idempotency-key | takes <IDEMPOTENCY_KEY> | Stable idempotency key preventing accidental duplicate submission (auto-generated if omitted)
+wx unsafe rpc --out-file | takes <PATH> | Write raw decrypted reply bytes to a private (0600) file instead of printing them to stdout
+wx unsafe rpc --out-format | takes <OUT_FORMAT>, default base64, values base64|hex | Encoding used when printing reply bytes to stdout (base64 or hex; default base64)
+wx unsafe rpc --path | required, takes <PATH> | Short-link request path starting with `/` (ASCII printable, no query, fragment or `..`, max 256 bytes)
+wx unsafe rpc --prepend-base-request | switch | Ask the daemon to build protobuf field 1 (BaseRequest) from the live session and prepend it ahead of the supplied body bytes
+wx unsafe rpc --timeout | takes <TIMEOUT>, default 30 | Per-request transport timeout in seconds (1..=60; default 30)
+wx unsafe rpc --yes | switch | Confirm that you understand the session, account and financial risks and want to send this raw request
 wx version | - | Show the CLI version, build target and API capabilities

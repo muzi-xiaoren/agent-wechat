@@ -20,7 +20,7 @@ pub const ACCOUNT_SCHEMA_VERSION: i64 = 18;
 pub(crate) struct SyncStage<'a> {
     pub(crate) id: &'a str,
     pub(crate) payload: &'a [u8],
-    pub(crate) received_cursor: &'a [u8],
+    pub(crate) received_cursor: Option<&'a [u8]>,
     pub(crate) stream: &'a str,
     /// Live or catchup, for a message batch fresh in this call.
     pub(crate) origin: Option<&'a str>,
@@ -97,6 +97,11 @@ pub struct SendIntent {
     pub local_message_id: Option<String>,
     /// Why the send failed or needs review. Null otherwise.
     pub error_code: Option<String>,
+    /// WeChat's own result code when it refused the send (`service_rejected`), such as -24.
+    /// Omitted otherwise.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_code: Option<i32>,
     /// When the send was created, as an RFC 3339 time.
     pub created_at: String,
 }
@@ -442,6 +447,37 @@ impl Store {
             Ok(())
         })
     }
+    /// Remove several runtime notes in one SQLite transaction so a crash cannot
+    /// leave paired index and payload keys half-removed.
+    #[track_caller]
+    pub fn clear_runtime_keys(&self, id: &str, keys: &[&str]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.control(id, |db| {
+            let mut present = false;
+            for key in keys {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime WHERE key=?1)",
+                    [key],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    present = true;
+                    break;
+                }
+            }
+            if !present {
+                return Ok(());
+            }
+            let tx = db.unchecked_transaction()?;
+            for key in keys {
+                tx.execute("DELETE FROM runtime WHERE key=?1", [key])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
     pub fn runtime_prefix(
         &self,
         account: &str,
@@ -461,6 +497,25 @@ impl Store {
             } else {
                 let mut q = db.prepare(crate::prefix_sql::RUNTIME_PREFIX_UNBOUNDED)?;
                 let rows = q.query_map(params![prefix, limit as i64], map_row)?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            }
+        })
+    }
+    /// List all runtime keys starting with `prefix` in key order without
+    /// loading values.
+    pub fn runtime_keys_with_prefix(&self, account: &str, prefix: &str) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            !prefix.is_empty() && prefix.len() <= 100,
+            codes::INVALID_RUNTIME_QUERY
+        );
+        self.control(account, |db| {
+            if let Some(end) = crate::prefix_upper_bound(prefix) {
+                let mut q = db.prepare(crate::prefix_sql::RUNTIME_KEYS_BY_PREFIX_BOUNDED)?;
+                let rows = q.query_map(params![prefix, end], |row| row.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            } else {
+                let mut q = db.prepare(crate::prefix_sql::RUNTIME_KEYS_BY_PREFIX_UNBOUNDED)?;
+                let rows = q.query_map(params![prefix], |row| row.get(0))?;
                 Ok(rows.collect::<rusqlite::Result<_>>()?)
             }
         })
@@ -694,7 +749,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "message",
             origin: None,
         };
@@ -717,7 +772,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "message",
             origin: Some(origin),
         };
@@ -743,18 +798,25 @@ impl Store {
             "openim" => "openim-received-cursor",
             _ => "received-cursor",
         };
-        self.control(account,|db|{
-        let tx=db.transaction()?;let fresh=tx.execute("INSERT OR IGNORE INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,?4)",params![id,payload,chrono::Utc::now().to_rfc3339(),stream])? == 1;
-        tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![cursor_key,received_cursor])?;
-        if stream == "message" { tx.execute("INSERT INTO runtime VALUES('cursor-projection-needed',?1) ON CONFLICT(key)DO UPDATE SET value=excluded.value",[b"1".as_slice()])?; }
-        if let Some(origin) = origin.filter(|_| fresh) {
-            let key = format!("apply-origin:{id}");
-            let sql = "INSERT INTO runtime(key,value) VALUES(?1,?2) \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-            tx.execute(sql, params![key, origin.as_bytes()])?;
-        }
-        tx.commit()?;Ok(fresh)
-    })
+        self.control(account, |db| {
+            let tx = db.transaction()?;
+            let fresh = tx.execute(
+                "INSERT OR IGNORE INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,?4)",
+                params![id, payload, chrono::Utc::now().to_rfc3339(), stream],
+            )? == 1;
+            if let Some(received_cursor) = received_cursor {
+                tx.execute("INSERT INTO runtime(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![cursor_key, received_cursor])?;
+                if stream == "message" {
+                    tx.execute("INSERT INTO runtime(key,value) VALUES('cursor-projection-needed',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [b"1".as_slice()])?;
+                }
+            }
+            if let Some(origin) = origin.filter(|_| fresh) {
+                let key = format!("apply-origin:{id}");
+                tx.execute("INSERT INTO runtime(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, origin.as_bytes()])?;
+            }
+            tx.commit()?;
+            Ok(fresh)
+        })
     }
     pub fn pending_reads(&self, account: &str) -> Result<usize> {
         self.control(account, |db| {
@@ -937,7 +999,28 @@ pub(crate) fn read_send(db: &Connection, account: &str, id: &str) -> Result<Send
         .map(String::from_utf8)
         .transpose()
         .context("invalid text projection receipt")?;
-    Ok(db.query_row("SELECT destination,state,client_id,server_id,error_code,created_at FROM outbox WHERE id=?1",[id],|r|Ok(SendIntent {id:id.into(),account_id:account.into(),destination:r.get(0)?,state:r.get(1)?,client_id:r.get(2)?,server_id:r.get(3)?,local_message_id,error_code:r.get(4)?,created_at:r.get(5)?}))?)
+    Ok(db.query_row(
+        "SELECT destination,state,client_id,server_id,error_code,created_at,\
+         (SELECT CAST(value AS TEXT) FROM runtime WHERE key='send-service-code:'||outbox.id) \
+         FROM outbox WHERE id=?1",
+        [id],
+        |r| {
+            Ok(SendIntent {
+                id: id.into(),
+                account_id: account.into(),
+                destination: r.get(0)?,
+                state: r.get(1)?,
+                client_id: r.get(2)?,
+                server_id: r.get(3)?,
+                local_message_id,
+                error_code: r.get(4)?,
+                service_code: r
+                    .get::<_, Option<String>>(6)?
+                    .and_then(|code| code.parse().ok()),
+                created_at: r.get(5)?,
+            })
+        },
+    )?)
 }
 
 #[cfg(test)]

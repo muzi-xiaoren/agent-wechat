@@ -53,7 +53,24 @@ mod logout;
 mod message_reminders;
 #[path = "message_results.rs"]
 pub(crate) mod message_results;
-pub use message_results::{MessageResultProvider, MessageTranscript, TranscriptStatus};
+#[path = "text_status.rs"]
+mod text_status;
+#[path = "unsafe_projections.rs"]
+pub(crate) mod unsafe_projections;
+#[path = "unsafe_pushes.rs"]
+mod unsafe_pushes;
+#[path = "unsafe_rpc.rs"]
+mod unsafe_rpc;
+pub use message_results::{
+    MessageResultProvider, MessageSecurityCheck, MessageTranscript, TranscriptStatus,
+};
+pub use unsafe_pushes::UnsafePushListenerGuard;
+#[path = "clawbot_contacts.rs"]
+mod clawbot_contacts;
+#[path = "clawbot_send.rs"]
+pub(crate) mod clawbot_send;
+#[path = "clawbot_sync.rs"]
+mod clawbot_sync;
 #[path = "message_translations.rs"]
 mod message_translations;
 #[path = "metadata.rs"]
@@ -248,14 +265,19 @@ pub struct CoreShared {
     pub(crate) cancels: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     pub(crate) workers: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) push_health: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    pub(crate) unsafe_projections_active: Mutex<BTreeMap<String, bool>>,
     logged_failures: position_save::LoggedFailures,
     /// Wakes an account loop before its next scheduled tick (up to 30 seconds away).
     pub(crate) account_wakers: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
     /// Sessions a renewal produced that no request has been accepted on yet.
     pub(crate) renewed_sessions: Mutex<BTreeMap<String, session_auth::RenewedSession>>,
+    /// ClawBot syncs that failed or stopped at the page limit, still to be made up for.
+    clawbot_retries: Mutex<BTreeMap<String, clawbot_sync::Retry>>,
     /// Scheduled session renewal's interval and the requests it waits for.
     session_renewal: session_auth::SessionRenewal,
     pub(crate) computer_name: Mutex<String>,
+    pub(crate) allow_unsafe_protocol: AtomicBool,
+    pub(crate) unsafe_push_hub: unsafe_pushes::UnsafePushHub,
     pub(crate) official_profiles: AsyncMutex<()>,
     pub stopping: AtomicBool,
     pub(crate) read_pools: Mutex<BTreeMap<String, Arc<crate::read_view::ReadPool>>>,
@@ -267,6 +289,8 @@ pub struct CoreShared {
     pub(crate) message_downloads: Mutex<crate::downloads::DownloadRegistry>,
     /// What the upload-notice rule remembers, in memory only as the official client does.
     pub(crate) upload_notices: Mutex<crate::upload_notices::UploadNoticeMemory>,
+    /// Safety checks that arrived before their message, in memory only as the official client does.
+    pub(crate) waiting_message_security: Mutex<sync_projection::WaitingMessageSecurity>,
     /// Moments page hashes and session, in memory as the official client keeps the hashes.
     pub(crate) moments: Mutex<crate::moments::MomentsMemory>,
     pub(crate) channels_sources: Mutex<crate::channels_stream::ChannelsSourceCache>,
@@ -424,14 +448,10 @@ mod pat_tests;
 mod recall_send_author;
 #[path = "send_submit.rs"]
 mod send_submit;
+use send_submit::SendReceipt;
 #[cfg(test)]
 #[path = "sync_call_records_tests.rs"]
 mod sync_call_records_tests;
-struct SendReceipt {
-    accepted: bool,
-    correlated: bool,
-    server_message_id: Option<String>,
-}
 #[derive(Serialize, Deserialize)]
 struct IdentityBinding {
     relative: String,
@@ -521,8 +541,11 @@ impl Core {
                 typing_caches: Mutex::new(BTreeMap::new()),
                 account_wakers: Mutex::new(BTreeMap::new()),
                 renewed_sessions: Mutex::new(BTreeMap::new()),
+                clawbot_retries: Mutex::default(),
                 session_renewal: session_auth::SessionRenewal::new(),
                 computer_name: Mutex::new(Self::DEFAULT_COMPUTER_NAME.into()),
+                allow_unsafe_protocol: AtomicBool::new(false),
+                unsafe_push_hub: unsafe_pushes::UnsafePushHub::default(),
                 call_epochs: Mutex::new(BTreeMap::new()),
                 upstream,
                 leases: Mutex::new(leases),
@@ -562,6 +585,7 @@ impl Core {
                 cancels: Mutex::new(BTreeMap::new()),
                 workers: Mutex::new(std::collections::BTreeSet::new()),
                 push_health: Mutex::new(BTreeMap::new()),
+                unsafe_projections_active: Mutex::new(BTreeMap::new()),
                 logged_failures: Mutex::default(),
                 official_profiles: AsyncMutex::new(()),
                 stopping: AtomicBool::new(false),
@@ -570,6 +594,7 @@ impl Core {
                 card_avatars: Mutex::new(Default::default()),
                 message_downloads: Mutex::new(Default::default()),
                 upload_notices: Mutex::new(Default::default()),
+                waiting_message_security: Mutex::new(Default::default()),
                 moments: Mutex::new(Default::default()),
                 channels_sources: Mutex::new(Default::default()),
                 favorite_runs: Mutex::new(Default::default()),
@@ -581,7 +606,7 @@ impl Core {
                 core.state_unfenced(&account.id)?;
             }
             core.store.recover_uncertain_sends(&account.id)?;
-            core.store.recover_media_jobs(&account.id)?;
+            core.recover_media_jobs(&account.id)?;
             core.store.recover_message_recalls(&account.id)?;
             core.store.recover_group_mutations(&account.id)?;
             core.store.recover_contact_mutations(&account.id)?;
@@ -1679,6 +1704,10 @@ impl Core {
         {
             bail!("invalid send request");
         }
+        clawbot_send::ensure_supported(
+            destination,
+            share.is_none() && !sealed_target && quote.is_none() && mentions.is_none(),
+        )?;
         let client_id =
             wechat_protocol::wire::client_message_id(format!("{account}:{key}").as_bytes()).max(1);
         let resolved_mentions = mentions
@@ -1893,12 +1922,7 @@ impl Core {
                             check
                         }),
                     );
-                    Ok(reply.map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    }))
+                    Ok(reply.map(SendReceipt::from))
                 })?
             } else {
                 native
@@ -1909,12 +1933,7 @@ impl Core {
                         payload.created_at,
                         payload.client_id,
                     )
-                    .map(|result| SendReceipt {
-                        accepted: result.accepted,
-                        correlated: result.returned_destination_matches
-                            && result.returned_client_id_matches,
-                        server_message_id: result.server_message_id,
-                    })
+                    .map(SendReceipt::from)
             };
             // A logout may suppress credential installation during this RPC,
             // but cannot erase an authenticated, accepted send receipt.
@@ -1945,13 +1964,9 @@ impl Core {
                     result.server_message_id.as_deref(),
                     None,
                 )?,
-                Ok(result) if !result.accepted => core.store.update_send(
-                    &account,
-                    &id,
-                    "failed",
-                    None,
-                    Some("service_rejected"),
-                )?,
+                Ok(result) if !result.accepted => {
+                    core.store.reject_send(&account, &id, result.service_code)?
+                }
                 Err(_) if admission_revoked.load(Ordering::Acquire) => core.store.update_send(
                     &account,
                     &id,
@@ -2442,6 +2457,8 @@ impl Core {
                 continue;
             }
             self.store.clear_runtime(&account.id, "history-caught-up")?;
+            self.store
+                .clear_runtime(&account.id, clawbot_sync::CAUGHT_UP)?;
             self.start_push_worker(&account.id)?;
             self.start_received_media_worker(&account.id);
             self.spawn_account_worker(account.id);

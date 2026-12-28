@@ -459,6 +459,11 @@ impl Core {
                 let delete = MomentSyncWrite::DeletePost { tid: group.id };
                 self.write_commands(account, id, &reply, vec![(index, delete)])
                     .await?;
+                // Only write a non-expiring operational tombstone if the post
+                // still has an album row in `SnsUserTimeLineBreakFlagV2` (or
+                // its feed removal failed); feed-only posts are already
+                // excluded by the official profile itself.
+                self.sync_deleted_listed(account, group.id).await?;
                 continue;
             }
             let stored = match read.get(&group.id) {
@@ -689,6 +694,7 @@ impl Core {
             &format!("skipped-control:{receipt}"),
             &serde_json::to_vec(&label)?,
         )?;
+        self.enqueue_unsafe_moments_push(account, receipt, command, raw, classification, reason)?;
         Ok(())
     }
 }

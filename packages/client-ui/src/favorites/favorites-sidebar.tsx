@@ -15,7 +15,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
-  Search,
+  Star,
   StickyNote,
   Tag,
   Trash2,
@@ -27,25 +27,22 @@ import type { Connection } from "../connection.ts";
 import type { LocalHubStatus } from "../desktop.ts";
 import { t } from "../i18n.ts";
 import { InfiniteScrollSentinel } from "../infinite-scroll.tsx";
+import type { OmniScope } from "../omni-search/omni-search-types.ts";
 import { PullToRefreshIndicator, usePullToRefresh } from "../pull-to-refresh.tsx";
 import { router } from "../router.ts";
 import type { Account, SessionState } from "../session.ts";
 import { HorizontalScroller } from "../primitives/horizontal-scroller.tsx";
-import { CloseButton } from "../ui.tsx";
+import { SearchTrigger } from "../primitives/search-trigger.tsx";
 import {
   FAVORITE_FILTER_PILLS,
   FavoriteActionError,
-  favoriteDisplaySubtitle,
-  favoriteDisplayTitle,
   favoriteFilterLabel,
-  formatFavoriteShortDate,
   formatQuotaBytes,
   matchesFavoriteFilter,
-  matchesLocalSearch,
   type FavoriteFilterId,
 } from "./favorites-helpers.ts";
+import { FavoriteSidebarRow } from "./favorite-sidebar-row.tsx";
 import { ConfirmFavoriteActionDialog, CreateTagDialog, RenameTagDialog } from "./favorite-tags-popover.tsx";
-import { FavoriteSidebarThumb } from "./favorite-sidebar-thumb.tsx";
 import type { FavoritesState } from "./use-favorites.ts";
 import "../primitives/spinner.css";
 import "./favorites-sidebar.css";
@@ -95,8 +92,15 @@ function FavoritesFilterStrip({ selected, onChange }: { selected: FavoriteFilter
         scrollStep={favoritesScrollStep}
       >
         {FAVORITE_FILTER_PILLS.slice(1).map((id) => (
-          <button key={id} type="button" className="filter-chip" aria-pressed={selected === id} onClick={() => onChange(selected === id ? "all" : id)}>
-            {favoriteFilterLabel(id)}
+          <button
+            key={id}
+            type="button"
+            className={`filter-chip${id === "starred" ? " fav-filter-chip-starred" : ""}`}
+            aria-pressed={selected === id}
+            onClick={() => onChange(selected === id ? "all" : id)}
+          >
+            {id === "starred" && <Star size={11} strokeWidth={1.9} aria-hidden="true" />}
+            <span>{favoriteFilterLabel(id)}</span>
           </button>
         ))}
       </HorizontalScroller>
@@ -113,6 +117,7 @@ export function FavoritesSidebar({
   here,
   selectedId,
   favorites,
+  setOmniScope,
   localHubBanner,
   localHubStatus,
   setFocusTroubleshoot,
@@ -124,6 +129,7 @@ export function FavoritesSidebar({
   here: { server: string; account: string };
   selectedId: number | null;
   favorites: FavoritesState;
+  setOmniScope: (scope: OmniScope) => void;
   localHubBanner: string | null;
   localHubStatus: LocalHubStatus | null;
   setFocusTroubleshoot: (focus: boolean) => void;
@@ -140,13 +146,7 @@ export function FavoritesSidebar({
     onRefresh: favorites.refresh,
   });
 
-  const visibleItems = useMemo(
-    () =>
-      favorites.items.filter(
-        (item) => matchesFavoriteFilter(item, favorites.filter) && matchesLocalSearch(item, favorites.searchQuery, favorites.detailsById[item.id]),
-      ),
-    [favorites.items, favorites.filter, favorites.searchQuery, favorites.detailsById],
-  );
+  const visibleItems = useMemo(() => favorites.items.filter((item) => matchesFavoriteFilter(item, favorites.filter)), [favorites.items, favorites.filter]);
 
   const activeTag = favorites.selectedTagId != null ? favorites.tags.find((tag) => tag.id === favorites.selectedTagId) : undefined;
   const quotaPercent =
@@ -175,26 +175,7 @@ export function FavoritesSidebar({
             </button>
           </div>
         </div>
-        <div className="search fav-search">
-          <Search size={15} strokeWidth={1.8} aria-hidden="true" />
-          <input
-            type="search"
-            value={favorites.searchQuery}
-            placeholder={t("favorites.filterPlaceholder")}
-            aria-label={t("favorites.filterPlaceholder")}
-            onChange={(event) => favorites.setSearchQuery(event.target.value)}
-          />
-          {favorites.searchQuery && (
-            <CloseButton
-              size="xs"
-              shape="circle"
-              className="fav-search-clear"
-              label={t("favorites.clearFilter")}
-              title={false}
-              onClick={() => favorites.setSearchQuery("")}
-            />
-          )}
-        </div>
+        <SearchTrigger title={t("favorites.searchFavorites")} onOpen={() => setOmniScope("favorites")} />
         <FavoritesFilterStrip selected={favorites.filter} onChange={favorites.setFilter} />
       </div>
 
@@ -287,53 +268,22 @@ export function FavoritesSidebar({
             </div>
           ) : visibleItems.length === 0 ? (
             <p className="no-results fav-no-results">
-              {favorites.searchQuery || favorites.filter !== "all" || favorites.selectedTagId != null
-                ? t("favorites.noMatchingItems")
-                : t("favorites.noItemsInList")}
+              {favorites.filter !== "all" || favorites.selectedTagId != null ? t("favorites.noMatchingItems") : t("favorites.noItemsInList")}
             </p>
           ) : (
             <div className="fav-list">
-              {visibleItems.map((item) => {
-                const detail = favorites.detailsById[item.id];
-                const selected = selectedId === item.id;
-                const title = favoriteDisplayTitle(item, detail);
-                const subtitle = favoriteDisplaySubtitle(item, detail);
-                const dateLabel = formatFavoriteShortDate(item.createdAt ?? item.updatedAt);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`fav-row ${selected ? "selected" : ""} ${item.status === "pending" ? "pending" : ""}`}
-                    aria-current={selected ? "page" : undefined}
-                    onClick={() => {
-                      favorites.clearNotice();
-                      router.push({ name: "favorite", ...here, favorite: String(item.id) });
-                    }}
-                  >
-                    <FavoriteSidebarThumb connection={connection} account={here.account} item={item} detail={detail} ensureDetail={favorites.ensureDetail} />
-                    <span className="fav-row-copy">
-                      <span className="fav-row-top">
-                        <strong className="fav-row-title">{title}</strong>
-                        {dateLabel && <time className="fav-row-date">{dateLabel}</time>}
-                      </span>
-                      {item.status === "pending" ? (
-                        <span className="fav-row-shimmer" aria-hidden="true" />
-                      ) : (
-                        subtitle && <span className="fav-row-preview">{subtitle}</span>
-                      )}
-                      {item.tags.length > 0 && (
-                        <span className="fav-row-tags">
-                          {item.tags.slice(0, 2).map((tag) => (
-                            <span key={tag.id} className="fav-row-tag">
-                              {tag.name ?? `#${tag.id}`}
-                            </span>
-                          ))}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
+              {visibleItems.map((item) => (
+                <FavoriteSidebarRow
+                  key={item.id}
+                  connection={connection}
+                  here={here}
+                  item={item}
+                  detail={favorites.detailsById[item.id]}
+                  selected={selectedId === item.id}
+                  ensureDetail={favorites.ensureDetail}
+                  onSelect={favorites.clearNotice}
+                />
+              ))}
             </div>
           )}
           <InfiniteScrollSentinel

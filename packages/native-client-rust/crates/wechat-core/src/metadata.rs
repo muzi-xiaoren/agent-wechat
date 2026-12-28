@@ -581,7 +581,12 @@ impl Core {
         }
         Ok(n)
     }
-    fn retain_contact_wire(&self, account: &str, ids: &[String], raw: &[u8]) -> Result<String> {
+    pub(super) fn retain_contact_wire(
+        &self,
+        account: &str,
+        ids: &[String],
+        raw: &[u8],
+    ) -> Result<String> {
         let key = format!("metadata-wire:{}", uuid::Uuid::new_v4());
         let body = ContactWireReceipt {
             requested: ids.to_vec(),
@@ -652,7 +657,7 @@ impl Core {
             Err(error) => Err(error),
         }
     }
-    fn contact_unavailable(&self, account: &str) -> Result<Vec<CatalogRejection>> {
+    pub(super) fn contact_unavailable(&self, account: &str) -> Result<Vec<CatalogRejection>> {
         const KEY: &str = "metadata-contacts-unavailable";
         let values = match self.store.runtime(account, KEY)? {
             Some(sealed) => serde_json::from_slice::<Vec<CatalogRejection>>(
@@ -695,21 +700,74 @@ impl Core {
         )?;
         Ok(ledger.len())
     }
-    fn metadata_contact_lookup(&self, account: &str, ids: &[String]) -> Result<ContactHydration> {
+    pub(super) fn apply_contact_reply(
+        &self,
+        account: &str,
+        requested: Vec<String>,
+        reply: MetadataReply<ContactLookup>,
+    ) -> Result<AppliedReceipt> {
+        let id = self.stage_metadata_body(account, ReceiptBody::Contacts { requested, reply })?;
+        self.apply_metadata_receipt(account, &id, false)
+    }
+    fn metadata_ordinary_contact_lookup(
+        &self,
+        account: &str,
+        ids: &[String],
+    ) -> Result<ContactHydration> {
         let reply = self.metadata_contact_reply(account, ids)?;
         let mut hydration = contact_hydration(ids, &reply.value, 0);
-        let id = self.stage_metadata_body(
-            account,
-            ReceiptBody::Contacts {
-                requested: ids.to_vec(),
-                reply,
-            },
-        )?;
-        let applied = self.apply_metadata_receipt(account, &id, false)?;
+        let applied = self.apply_contact_reply(account, ids.to_vec(), reply)?;
         hydration.applied = applied.count;
         hydration.take_unreadable(applied.unreadable);
-        self.record_contact_hydration(account, &hydration)?;
         Ok(hydration)
+    }
+    fn metadata_contact_lookup(&self, account: &str, ids: &[String]) -> Result<ContactHydration> {
+        let outcome = if ids
+            .iter()
+            .any(|id| wechat_protocol::clawbot::is_clawbot_chat(id))
+        {
+            let (clawbot, ordinary): (Vec<_>, Vec<_>) = ids
+                .iter()
+                .cloned()
+                .partition(|id| wechat_protocol::clawbot::is_clawbot_chat(id));
+            let mut outcome = self.metadata_clawbot_contact_lookup(account, &clawbot)?;
+            if !ordinary.is_empty() {
+                let other = self.metadata_ordinary_contact_lookup(account, &ordinary)?;
+                outcome.applied += other.applied;
+                outcome.failed += other.failed;
+                outcome.unresolved += other.unresolved;
+                outcome.settled.extend(other.settled);
+                outcome.rejections.extend(other.rejections);
+                outcome.unreadable.extend(other.unreadable);
+            }
+            outcome
+        } else {
+            self.metadata_ordinary_contact_lookup(account, ids)?
+        };
+        self.record_contact_hydration(account, &outcome)?;
+        Ok(outcome)
+    }
+    #[cfg(test)]
+    pub(super) fn stage_contact_catalog_page(
+        &self,
+        account: &str,
+        usernames: Vec<String>,
+    ) -> Result<String> {
+        let page = MetadataReply {
+            value: InitContactPage {
+                contact_sequence: 7,
+                room_sequence: 0,
+                more: false,
+                usernames,
+            },
+            raw: vec![],
+        };
+        self.stage_metadata_body(account, ReceiptBody::ContactCatalog(page))
+    }
+    #[cfg(test)]
+    pub(super) fn run_contact_catalog_pass(&self, account: &str) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        self.sync_metadata_contacts(account, "catalog", 1, deadline)
     }
     /// Exact lookup of known contacts for a queued refresh: which ones the
     /// service answered for, and which of those answers couldn't be read.
@@ -749,6 +807,8 @@ impl Core {
             } => {
                 let source = if contact_id.ends_with("@openim") {
                     self.metadata_openim_avatar_source(account, &contact_id, room_id.as_deref())?
+                } else if wechat_protocol::clawbot::is_clawbot_chat(&contact_id) {
+                    self.metadata_clawbot_avatar_source(account, &contact_id)?
                 } else {
                     let reply =
                         self.metadata_contact_reply(account, std::slice::from_ref(&contact_id))?;

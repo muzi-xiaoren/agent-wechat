@@ -136,6 +136,16 @@ impl SimulatorUpstream {
         }))
     }
 }
+fn reply_service_code(reply: &SendReply) -> i32 {
+    if reply.accepted {
+        0
+    } else if reply.service_code != 0 {
+        reply.service_code
+    } else {
+        -1
+    }
+}
+
 impl Upstream for SimulatorUpstream {
     fn group_mutation_raw(
         &self,
@@ -156,6 +166,56 @@ impl Upstream for SimulatorUpstream {
             session: self.session(state)?,
             request: request.clone(),
         })
+    }
+    fn raw_authenticated_rpc_guarded(
+        &self,
+        state: &mut AccountState,
+        request: wechat_protocol::RawRpcRequest,
+        before_submit: wechat_core::upstream::TextSendGuard,
+    ) -> Result<wechat_protocol::RawRpcReply> {
+        request
+            .validate()
+            .map_err(|err| err.context(wechat_protocol::NativeRequestNotSubmitted))?;
+        let body = if let Some(scene) = request.prepend_base_request_scene() {
+            let base = wechat_protocol::wire::base_request(&state.device, state.uin, scene)
+                .map_err(|err| err.context(wechat_protocol::NativeRequestNotSubmitted))?;
+            let prefix =
+                wechat_protocol::protobuf::message(&[wechat_protocol::protobuf::bytes(1, &base)])
+                    .map_err(|err| err.context(wechat_protocol::NativeRequestNotSubmitted))?;
+            let mut combined = Vec::with_capacity(prefix.len() + request.body().len());
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(request.body());
+            combined
+        } else {
+            request.body().to_vec()
+        };
+        let session = self
+            .session(state)
+            .map_err(|err| err.context(wechat_protocol::NativeRequestNotSubmitted))?;
+        before_submit().map_err(|err| err.context(wechat_protocol::NativeRequestNotSubmitted))?;
+        let response: RawRpcSimResponse = self.rpc(&Request::RawRpc {
+            session,
+            cgi: request.cgi(),
+            path: request.path().to_owned(),
+            body,
+        })?;
+        if response.drop_after_submit {
+            bail!("simulator_raw_rpc_dropped");
+        }
+        if let Some(code) = response.envelope_error {
+            return Err(wechat_protocol::ServiceRejected::new(
+                wechat_protocol::Service::NativeEnvelope,
+                code,
+            )
+            .into());
+        }
+        if response.body.len() > request.max_reply_bytes() {
+            return Err(anyhow::Error::new(wechat_protocol::RawRpcReplyTooLarge));
+        }
+        Ok(wechat_protocol::RawRpcReply::new(
+            response.body,
+            response.cookie_updated,
+        ))
     }
     fn group_pin_change_raw(
         &self,
@@ -227,6 +287,41 @@ impl Upstream for SimulatorUpstream {
         self.rpc(&Request::UploadOwnCover {
             session: self.session(state)?,
             cover_bytes: prepared.thumb.bytes.clone(),
+        })
+    }
+    fn fetch_text_status_icons(
+        &self,
+        state: &mut AccountState,
+        _active_at: Option<u32>,
+    ) -> Result<wechat_protocol::text_status::TextStatusIconCatalog> {
+        self.rpc(&Request::TextStatusIcons {
+            session: self.session(state)?,
+        })
+    }
+    fn fetch_text_status_histories(
+        &self,
+        state: &mut AccountState,
+        limit: u32,
+    ) -> Result<Vec<wechat_protocol::text_status::TextStatusEntry>> {
+        self.rpc(&Request::TextStatusHistories {
+            session: self.session(state)?,
+            limit,
+        })
+    }
+    fn publish_text_status(
+        &self,
+        state: &mut AccountState,
+        input: &wechat_protocol::text_status::PublishTextStatusInput,
+    ) -> Result<wechat_protocol::text_status::TextStatusEntry> {
+        self.rpc(&Request::PublishTextStatus {
+            session: self.session(state)?,
+            input: input.clone(),
+        })
+    }
+    fn clear_text_status(&self, state: &mut AccountState, status_id: &str) -> Result<()> {
+        self.rpc(&Request::ClearTextStatus {
+            session: self.session(state)?,
+            status_id: status_id.into(),
         })
     }
     fn group_detail_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
@@ -652,6 +747,30 @@ impl Upstream for SimulatorUpstream {
         self.validate_state(state)?;
         crate::miniprogram_fixture::info(app_id)
     }
+    fn sync_official_account_attributes(
+        &self,
+        state: &mut AccountState,
+        username: &str,
+        last_attr_version: &[u8],
+    ) -> Result<wechat_protocol::official_accounts::BizAttrSyncReply> {
+        self.rpc(&Request::SyncOfficialAccountAttributes {
+            session: self.session(state)?,
+            username: username.to_owned(),
+            last_attr_version: last_attr_version.to_vec(),
+        })
+    }
+    fn official_account_notices(
+        &self,
+        state: &mut AccountState,
+        username: &str,
+        action: wechat_protocol::official_accounts::SubscribeMsgReadAction,
+    ) -> Result<wechat_protocol::official_accounts::SubscribeMsgReply> {
+        self.rpc(&Request::OfficialAccountNotices {
+            session: self.session(state)?,
+            username: username.to_owned(),
+            action,
+        })
+    }
     fn mini_program_package_link(
         &self,
         state: &mut AccountState,
@@ -661,6 +780,49 @@ impl Upstream for SimulatorUpstream {
     ) -> Result<wechat_protocol::miniprogram::MiniProgramPackageLink> {
         self.validate_state(state)?;
         crate::miniprogram_fixture::package_link(app_id, version, md5)
+    }
+    fn translate_texts(
+        &self,
+        state: &mut AccountState,
+        items: &[wechat_protocol::msg_translate::TranslateTextInput],
+        target_lang: &str,
+    ) -> Result<wechat_protocol::msg_translate::TranslateReply> {
+        self.validate_state(state)?;
+        crate::message_reading_fixture::translate_texts(items, target_lang)
+    }
+    fn detect_text_language(
+        &self,
+        state: &mut AccountState,
+        text: &str,
+    ) -> Result<wechat_protocol::msg_translate::TextLangDetectReply> {
+        self.validate_state(state)?;
+        crate::message_reading_fixture::detect_text_language(text)
+    }
+    fn check_voice_trans(
+        &self,
+        state: &mut AccountState,
+        input: &wechat_protocol::voice_trans::VoiceTransInput,
+    ) -> Result<wechat_protocol::voice_trans::CheckVoiceReply> {
+        self.validate_state(state)?;
+        crate::message_reading_fixture::check_voice_trans(input)
+    }
+    fn upload_voice_for_trans(
+        &self,
+        state: &mut AccountState,
+        input: &wechat_protocol::voice_trans::VoiceTransInput,
+        start: u32,
+        len: u32,
+    ) -> Result<wechat_protocol::voice_trans::UploadVoiceTransReply> {
+        self.validate_state(state)?;
+        crate::message_reading_fixture::upload_voice_for_trans(input, start, len)
+    }
+    fn get_voice_trans_result(
+        &self,
+        state: &mut AccountState,
+        voice_id: &str,
+    ) -> Result<wechat_protocol::voice_trans::VoiceTransResult> {
+        self.validate_state(state)?;
+        crate::message_reading_fixture::get_voice_trans_result(voice_id)
     }
     /// Only the synthetic article pages and Mini Program package are served: no request
     /// leaves the process.
@@ -816,7 +978,7 @@ impl Upstream for SimulatorUpstream {
         Ok(TextSendResult {
             accepted: reply.accepted,
             outer_code: 0,
-            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            item_code: Some(reply_service_code(&reply)),
             server_message_id: reply.server_id,
             returned_destination_matches: true,
             returned_client_id_matches: true,
@@ -842,7 +1004,7 @@ impl Upstream for SimulatorUpstream {
         Ok(TextSendResult {
             accepted: reply.accepted,
             outer_code: 0,
-            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            item_code: Some(reply_service_code(&reply)),
             server_message_id: reply.server_id,
             returned_destination_matches: true,
             returned_client_id_matches: true,
@@ -876,7 +1038,7 @@ impl Upstream for SimulatorUpstream {
             } else {
                 wechat_protocol::media_send::SendStatus::Rejected
             },
-            service_code: if reply.accepted { 0 } else { -1 },
+            service_code: reply_service_code(&reply),
             server_message_id: reply.server_id,
             client_id_matches: Some(true),
         })
@@ -901,7 +1063,7 @@ impl Upstream for SimulatorUpstream {
         Ok(TextSendResult {
             accepted: reply.accepted,
             outer_code: 0,
-            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            item_code: Some(reply_service_code(&reply)),
             server_message_id: reply.server_id,
             returned_destination_matches: true,
             returned_client_id_matches: true,
@@ -921,7 +1083,13 @@ impl Upstream for SimulatorUpstream {
             client_id: client_id.into(),
         })?;
         Ok(wechat_protocol::pat::SendPatResponse {
-            service_code: if reply.accepted { 0 } else { -1 },
+            service_code: if reply.accepted {
+                0
+            } else if reply.service_code != 0 {
+                reply.service_code
+            } else {
+                -1
+            },
             accepted: reply.accepted,
             sysmsg: reply.sysmsg,
             server_message_id: reply.server_id,
@@ -975,7 +1143,7 @@ impl Upstream for SimulatorUpstream {
         Ok(TextSendResult {
             accepted: reply.accepted,
             outer_code: 0,
-            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            item_code: Some(reply_service_code(&reply)),
             server_message_id: reply.server_id,
             returned_destination_matches: true,
             returned_client_id_matches: true,
@@ -1000,7 +1168,7 @@ impl Upstream for SimulatorUpstream {
             } else {
                 wechat_protocol::media_send::SendStatus::Rejected
             },
-            service_code: if reply.accepted { 0 } else { -1 },
+            service_code: reply_service_code(&reply),
             server_message_id: reply.server_id,
             client_id_matches: Some(true),
         })
@@ -1015,6 +1183,33 @@ impl Upstream for SimulatorUpstream {
         let result = self.send_app_msg(state, params)?;
         let accepted = result.status == wechat_protocol::media_send::SendStatus::ServerAccepted;
         Ok((result, accepted.then_some(params.created_at)))
+    }
+    fn create_message_reminder(
+        &self,
+        state: &mut AccountState,
+        input: &wechat_protocol::message_reminders::MessageReminderInput,
+    ) -> Result<String> {
+        self.validate_state(state)?;
+        crate::message_reminders_fixture::create_message_reminder(
+            self.address,
+            &state.own_username,
+            input,
+        )
+    }
+    fn remove_message_reminder(&self, state: &mut AccountState, id: &str) -> Result<()> {
+        self.validate_state(state)?;
+        crate::message_reminders_fixture::remove_message_reminder(
+            self.address,
+            &state.own_username,
+            id,
+        )
+    }
+    fn message_reminders(
+        &self,
+        state: &mut AccountState,
+    ) -> Result<Vec<wechat_protocol::message_reminders::PendingMessageReminder>> {
+        self.validate_state(state)?;
+        crate::message_reminders_fixture::message_reminders(self.address, &state.own_username)
     }
     fn push_connection(&self, state: &AccountState) -> Result<Box<dyn PushConnection>> {
         Ok(Box::new(SimulatorPush {

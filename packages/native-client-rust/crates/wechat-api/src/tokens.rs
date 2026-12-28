@@ -43,7 +43,8 @@ pub struct NativeAuthContext {
     pub token_name: Option<String>,
     /// Account IDs this token may access, or `["*"]` for every account.
     pub accounts: Vec<String>,
-    /// Permission scopes granted to this token (all scopes for the owner token).
+    /// Permission scopes granted to this token (all standard scopes for the owner token,
+    /// excluding opt-in `unsafe-*` scopes).
     pub scopes: Vec<TokenScope>,
     /// Unix time in seconds when this token expires. Omitted when it does not expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,7 +60,10 @@ pub struct TokenRequest {
     pub name: String,
     /// Account IDs the token can use, or `["*"]` for every account.
     pub accounts: Vec<String>,
-    /// Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls` or `admin`.
+    /// Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls`, `admin`,
+    /// or the opt-in unsafe scopes `unsafe-rpc`, `unsafe-read` and `unsafe-save`. Only the owner
+    /// token may mint tokens (including unsafe scopes), so refusing the owner token on `/unsafe/*`
+    /// is an accident guard rather than a security boundary against a holder of the owner token.
     #[ts(type = "Array<TokenScope>")]
     pub scopes: Vec<String>,
     /// Unix time in seconds when the token stops working. Omit it for no expiry.
@@ -157,7 +161,7 @@ pub(super) fn auth_context(claims: &Claims) -> NativeAuthContext {
             token_id: None,
             token_name: None,
             accounts: vec!["*".into()],
-            scopes: TokenScope::ALL.to_vec(),
+            scopes: TokenScope::STANDARD.to_vec(),
             expires_at: None,
         },
         Some(grant) => NativeAuthContext {
@@ -291,6 +295,66 @@ pub(super) async fn record_last_used_if_due(app: &App, grant: &AccessToken) {
         let store = app.core.store.clone();
         let id = grant.id.clone();
         let _ = tokio::task::spawn_blocking(move || store.touch_token_last_used(&id, now)).await;
+    }
+}
+
+pub fn read_token(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let file = wechat_platform::OpenOptions::new()
+        .read(true)
+        .custom_flags(wechat_platform::NOFOLLOW)
+        .open(path)
+        .context("cannot open API token file")?;
+    let meta = file.metadata().context("cannot read API token metadata")?;
+    if !meta.is_file() || !wechat_platform::private_file(&file)? || meta.len() > 1024 {
+        bail!("API token must be an owner-only regular file of at most 1024 bytes");
+    }
+    let mut token = String::new();
+    file.take(1025)
+        .read_to_string(&mut token)
+        .context("cannot read API token file")?;
+    if token.len() > 1024 {
+        bail!("API token file is too large");
+    }
+    let token = token.trim();
+    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("invalid API token file");
+    }
+    Ok(token.into())
+}
+
+/// A new random owner token: 32 bytes from the OS, as 64 hex characters.
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn provision_token(path: &std::path::Path, allow_create: bool) -> Result<String> {
+    use std::io::Write;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return read_token(path);
+    }
+    if !allow_create {
+        bail!("explicit API token file is missing");
+    }
+    let parent = path.parent().context("token file needs a parent")?;
+    wechat_store::private_dir(parent)?;
+    let token = generate_token();
+    match wechat_platform::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(mut file) => {
+            writeln!(file, "{token}")?;
+            file.sync_all()?;
+            wechat_platform::sync_dir(parent)?;
+            Ok(token)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_token(path),
+        Err(e) => Err(e).context("cannot provision API token"),
     }
 }
 

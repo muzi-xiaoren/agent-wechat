@@ -64,6 +64,10 @@
                 "description": "Optional machine-readable factual reason narrowing `code`, such as an `ArticleUnavailableReason` for `article_unavailable`.",
                 "type": "string"
               },
+              "serviceCode": {
+                "description": "Optional integer service/envelope code returned by WeChat (set for `unsafe_rpc_envelope_rejected`).",
+                "type": "integer"
+              },
               "upstreamStatus": {
                 "description": "Optional upstream HTTP status code when the failure was a non-success HTTP response (set for `article_unavailable` with `reason: \"http_status\"`).",
                 "maximum": 599,
@@ -2207,6 +2211,52 @@
           }
         ]
       },
+      "DueMessageReminder": {
+        "description": "Target chat and message carried by a WeChat due-reminder notification card.",
+        "properties": {
+          "messageId": {
+            "description": "Local message ID of the reminded message when a single matching message is saved in\n`threadId`. Omitted when the message is not saved locally or cannot be matched uniquely.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduledTime": {
+            "description": "Reminder display time carried on the card as formatted by WeChat (for example\n`YYYY-MM-DD HH:MM`), when present. Not an RFC 3339 timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverId": {
+            "description": "WeChat's server ID for the reminded message, as a decimal string.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Reminder text carried on the card for the reminded message, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "ID of the chat the reminded message belongs to.",
+            "type": "string"
+          },
+          "threadName": {
+            "description": "Display name of the chat carried on the reminder card, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "threadId",
+          "serverId"
+        ],
+        "type": "object"
+      },
       "EventAckRequest": {
         "additionalProperties": false,
         "description": "Request to record how far a consumer has read the events.",
@@ -2881,6 +2931,29 @@
               "null"
             ]
           },
+          "pendingDetailsCount": {
+            "description": "Set on `search` responses: count of stored favorites whose details are still\npending from WeChat (`sync_status` 1 has no body yet; `sync_status` 2 awaits\nrefreshed details while its previously stored body remains searchable). Omitted\non unfiltered listings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "Set on `search` responses: `true` when the scan exhausted stored favorites or\nfilled the page with an exact `nextCursor`, `false` when it hit the per-page\nrow scan budget so `nextCursor` continues scanning older rows. Omitted on\nunfiltered listings.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "synced": {
+            "description": "Set on `search` responses: whether Favorites has completed at least one sync\npass (`fav_sync_key` exists in `favorite.db`). Omitted on unfiltered listings.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "usage": {
             "anyOf": [
               {
@@ -3212,6 +3285,20 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "search": {
+            "description": "Search saved favorites locally without syncing from WeChat (up to 256 bytes;\nwhitespace-separated terms must all match). The name `query` is accepted too.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starred": {
+            "description": "Only starred favorites (`true`), or only unstarred favorites (`false`).\nItems whose star status is unknown (`starred: null`) are left out.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -3677,6 +3764,27 @@
           "usedBytes",
           "totalBytes"
         ],
+        "type": "object"
+      },
+      "FollowOfficialAccountRequest": {
+        "additionalProperties": false,
+        "description": "Request body for following an Official Account by direct ID (`gh_…`) or search `targetRef`.",
+        "properties": {
+          "id": {
+            "description": "Direct Official Account username (for example `gh_…`). Mutually exclusive with `targetRef`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetRef": {
+            "description": "Opaque `targetRef` returned by `POST /official-accounts/search`. Mutually exclusive with `id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ForwardKeyQuery": {
@@ -4670,7 +4778,7 @@
             ]
           },
           "attempts": {
-            "description": "How many times the job has been started. A failed job can be retried only while this is\nbelow 3.",
+            "description": "How many times the job has been started, not counting a batch's automatic retries. A failed\njob can be retried only while this is below 3.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -4709,7 +4817,7 @@
             ]
           },
           "result": {
-            "description": "Details of the outcome. Its fields depend on the job, and it is null until there is\nsomething to report. A `send_batch` job reports a `MediaBatchResult`."
+            "description": "Details of the outcome. Its fields depend on the job, and it is null until there is\nsomething to report. When WeChat refused a media or sticker send, `result.serviceCode`\nholds WeChat's own result code. A `send_batch` job reports a `MediaBatchResult`."
           },
           "retryable": {
             "description": "True when the job can be retried.",
@@ -5020,6 +5128,38 @@
           "markdown"
         ],
         "type": "object"
+      },
+      "MessageArticleQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for reading an article linked from a saved message.",
+        "properties": {
+          "item": {
+            "default": null,
+            "description": "Zero-based index of the article to read in a multi-article Official Account push (default 0, the cover article).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MessageDirection": {
+        "description": "Whether a message was received or sent by this account.",
+        "oneOf": [
+          {
+            "const": "incoming",
+            "description": "Received from someone else.",
+            "type": "string"
+          },
+          {
+            "const": "outgoing",
+            "description": "Sent by this account, here or on another device.",
+            "type": "string"
+          }
+        ]
       },
       "MessageDownload": {
         "description": "Ephemeral download bundle state and live transfer progress.",
@@ -5573,6 +5713,43 @@
         ],
         "type": "object"
       },
+      "MessageSecurityCheck": {
+        "description": "The result of WeChat's safety check of a message. The numbers are WeChat's own: 0 means no\nrestriction, and other values are passed on as they came.",
+        "properties": {
+          "blockRange": {
+            "description": "WeChat's `block-range` value. Omitted when WeChat sent none.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "foldReduce": {
+            "description": "WeChat's `fold-reduce` value. It is 1 for a shared link that WeChat wants shown folded.\nOmitted when WeChat sent none.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "riskFileFlag": {
+            "description": "WeChat's `risk-file-flag` value, set for a file WeChat flags as risky. Only 0 has been seen\nlive; omitted when WeChat sent none.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "riskWarningUrl": {
+            "description": "Page with WeChat's warning about the message. Only empty values have been seen live;\nomitted when empty or absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "MessageSummary": {
         "description": "Structured read-only summary for a rich message type.",
         "oneOf": [
@@ -6100,6 +6277,98 @@
               "template"
             ],
             "type": "object"
+          },
+          {
+            "description": "Official Account single- or multi-article push (`<mmreader><category><item>`).",
+            "properties": {
+              "accountId": {
+                "description": "Username of the Official Account that sent the push, when carried in the message.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "accountName": {
+                "description": "Display name of the Official Account that sent the push, when carried in the message.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "items": {
+                "description": "Articles in this push in order (`0` is the cover article; `1..N-1` are secondary items).",
+                "items": {
+                  "$ref": "#/components/schemas/OfficialAccountArticleItem"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "official_account_articles",
+                "type": "string"
+              },
+              "totalCount": {
+                "description": "Total article count when `items` is truncated for thread previews.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "items"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Official Account or Service Notification template card (`<mmreader><template_detail>`).",
+            "properties": {
+              "accountName": {
+                "description": "Publishing account display name when present.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fields": {
+                "description": "Ordered key/value detail rows carried on the template card.",
+                "items": {
+                  "$ref": "#/components/schemas/TemplateNotificationField"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "template_notification",
+                "type": "string"
+              },
+              "subtitle": {
+                "description": "Secondary description when present and distinct from `title`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "description": "Card title when present.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "description": "Destination `http` or `https` URL when carried on the card.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -6224,6 +6493,40 @@
           "name",
           "description",
           "domains"
+        ],
+        "type": "object"
+      },
+      "MiniProgramCard": {
+        "description": "Read-only Mini Program card (`49/33` and `49/36`) page link metadata read from the\nsaved message. Populated only on single-message reads\n(`GET /v1/accounts/{account}/messages/{id}`), omitted on lists, search, chat previews,\nexports, events, quoted/combined cards, and recalled messages.",
+        "properties": {
+          "appId": {
+            "description": "Mini Program AppID from `<weappinfo><appid>`. Omitted when absent or invalid.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appUsername": {
+            "description": "Mini Program username (`gh_…@app`) from `<weappinfo><username>`. Omitted when\nabsent or invalid.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hasShareToken": {
+            "description": "Whether the card carries a share token (`<shareId>` or `<sharekey>`). The raw token\nis never returned.",
+            "type": "boolean"
+          },
+          "pagePath": {
+            "description": "Mini Program page path including its query string as stored in\n`<weappinfo><pagepath>`. Omitted when absent, invalid, or over 8,192 bytes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hasShareToken"
         ],
         "type": "object"
       },
@@ -8114,6 +8417,29 @@
               "string",
               "null"
             ]
+          },
+          "partial": {
+            "description": "Set on `search` responses: `true` when local Moments storage may be\nincomplete — always `true` when `author` is omitted; with `author`,\n`true` when `sns.db` is missing, has break-flag gaps, or has not reached\nthe end of that album. Omitted on unfiltered listings.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "savedCount": {
+            "description": "Set on `search` responses: count of stored listed posts in `sns.db`\nwithin the requested scope (posts listed in `SnsMainTimeLineBreakFlag`\nor `SnsUserTimeLineBreakFlagV2`, not posts fetched only by ID; includes\nany deleted post whose album row awaits refresh). Omitted on unfiltered\nlistings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "Set on `search` responses: `true` when the scan exhausted stored posts or\nfilled the page with an exact `next` cursor, `false` when it hit the per-page\nrow scan budget so `next` continues scanning older stored posts. Omitted on\nunfiltered listings.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -8737,16 +9063,23 @@
             ]
           },
           "pinned": {
-            "description": "List only the posts `author` pinned to the top of their album, newest\nfirst. The first page is read from WeChat. Needs `author`.",
+            "description": "List only the posts `author` pinned to the top of their album, newest\nfirst. The first page is read from WeChat. Needs `author` and cannot be\ncombined with `search`.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "refresh": {
-            "description": "Read this page from WeChat again even when its posts are stored. The\nfirst page is always read from WeChat.",
+            "description": "Read this page from WeChat again even when its posts are stored. The\nfirst page is always read from WeChat. Cannot be combined with `search`.",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "search": {
+            "description": "Search saved Moments locally in `sns.db` without contacting WeChat (up\nto 256 bytes; whitespace-separated terms must all match). Cannot be\ncombined with `refresh` or `pinned`. The name `query` is accepted too.",
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -8953,7 +9286,7 @@
             "description": "Whether this request uses the hub's owner token or a scoped API token."
           },
           "scopes": {
-            "description": "Permission scopes granted to this token (all scopes for the owner token).",
+            "description": "Permission scopes granted to this token (all standard scopes for the owner token,\nexcluding opt-in `unsafe-*` scopes).",
             "items": {
               "$ref": "#/components/schemas/TokenScope"
             },
@@ -9290,6 +9623,13 @@
             "description": "Pass it as `cursor` with the same query to get the next page. Null on the last page.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "For streaming message search, `true` when all older matching history has been scanned and\n`false` when older history remains (pass `nextCursor` with the same query to scan older\nmessages, even if this page returned fewer than `limit` items after reaching the scan\nbudget). Omitted on non-streaming list routes.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -10090,6 +10430,13 @@
               "null"
             ]
           },
+          "scanComplete": {
+            "description": "For streaming message search, `true` when all older matching history has been scanned and\n`false` when older history remains (pass `nextCursor` with the same query to scan older\nmessages, even if this page returned fewer than `limit` items after reaching the scan\nbudget). Omitted on non-streaming list routes.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "sourceGeneration": {
             "description": "Fingerprint of the saved profile data the page was read from. It changes when the profile\nfiles change.",
             "type": "string"
@@ -10160,6 +10507,13 @@
             "description": "Pass it as `cursor` with the same query to get the next page. Null on the last page.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "For streaming message search, `true` when all older matching history has been scanned and\n`false` when older history remains (pass `nextCursor` with the same query to scan older\nmessages, even if this page returned fewer than `limit` items after reaching the scan\nbudget). Omitted on non-streaming list routes.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -10675,6 +11029,17 @@
             "$ref": "#/components/schemas/NativeMentions",
             "description": "Which members the message mentions."
           },
+          "miniProgram": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MiniProgramCard"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Read-only Mini Program card (`49/33` and `49/36`) page link metadata. Populated only on\nsingle-message reads (`GET /v1/accounts/{account}/messages/{id}`), omitted on lists,\nsearch, exports, events, quoted/combined cards, and other messages."
+          },
           "quote": {
             "anyOf": [
               {
@@ -10697,6 +11062,28 @@
               }
             ],
             "description": "Recall details. Present only when the message was recalled, in which case `body` is\n`[Message recalled]`."
+          },
+          "reminder": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DueMessageReminder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Target chat and message for a due message reminder delivered on the reminders or service\nnotifications chat. Omitted for other messages and when recalled."
+          },
+          "security": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageSecurityCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The result of WeChat's safety check of the message, such as a shared link that WeChat wants\nshown folded. It can arrive after the message. Omitted when WeChat sent none."
           },
           "senderId": {
             "description": "ID of the sender. Null for system notices and when the sender cannot be determined.",
@@ -10803,6 +11190,13 @@
             "description": "Pass it as `cursor` with the same query to get the next page. Null on the last page.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "For streaming message search, `true` when all older matching history has been scanned and\n`false` when older history remains (pass `nextCursor` with the same query to scan older\nmessages, even if this page returned fewer than `limit` items after reaching the scan\nbudget). Omitted on non-streaming list routes.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -11221,6 +11615,14 @@
               "null"
             ]
           },
+          "serviceCode": {
+            "description": "WeChat's own result code when it refused the send (`service_rejected`), such as -24.\nOmitted otherwise.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "state": {
             "description": "`queued`, `submitting`, `accepted` (WeChat took it), `failed` (WeChat refused it),\n`needs_review` (the outcome is unknown, so check the chat before sending again) or\n`cancelled`.",
             "type": "string"
@@ -11605,6 +12007,13 @@
               "null"
             ]
           },
+          "scanComplete": {
+            "description": "For streaming message search, `true` when all older matching history has been scanned and\n`false` when older history remains (pass `nextCursor` with the same query to scan older\nmessages, even if this page returned fewer than `limit` items after reaching the scan\nbudget). Omitted on non-streaming list routes.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "sourceGeneration": {
             "description": "Fingerprint of the saved profile data the page was read from. It changes when the profile\nfiles change.",
             "type": "string"
@@ -11744,6 +12153,762 @@
         "required": [
           "released"
         ],
+        "type": "object"
+      },
+      "OfficialAccount": {
+        "description": "Public profile and local state of one Official Account.",
+        "properties": {
+          "alias": {
+            "description": "Public WeChat alias (ID handle) when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "avatarAvailable": {
+            "description": "True when an avatar can be fetched through the contact avatar route.",
+            "type": "boolean"
+          },
+          "displayName": {
+            "description": "Display name shown in lists (local remark, nickname, alias, or ID).",
+            "type": "string"
+          },
+          "followed": {
+            "description": "True when the signed-in account currently follows this Official Account (`flag & 1`).",
+            "type": "boolean"
+          },
+          "hasMenu": {
+            "description": "True when the account advertises custom menu buttons in stored metadata.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "WeChat username of the Official Account (for example `gh_…` or a verified system ID).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OfficialAccountKind",
+            "description": "Whether this is a Subscription Account, Service Account, or other type."
+          },
+          "menuItemCount": {
+            "description": "Total count of custom menu buttons (including nested child buttons).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "muted": {
+            "description": "True when notifications from this account are muted (`flag & 0x200`).",
+            "type": "boolean"
+          },
+          "nickname": {
+            "description": "Account nickname when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinned": {
+            "description": "True when this account's chat is pinned (`flag & 0x800`).",
+            "type": "boolean"
+          },
+          "signature": {
+            "description": "Account introduction / signature when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starred": {
+            "description": "True when the account is starred (`flag & 0x40`).",
+            "type": "boolean"
+          },
+          "syncVersion": {
+            "description": "Last attribute sync version stored in `biz_info.sync_version`, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified": {
+            "description": "True when WeChat's Official Account verification bit is set (`verify_flag & 8`).",
+            "type": "boolean"
+          },
+          "verifyInfo": {
+            "description": "Verification authority or organization description when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "displayName",
+          "kind",
+          "followed",
+          "verified",
+          "starred",
+          "muted",
+          "pinned",
+          "hasMenu",
+          "menuItemCount",
+          "avatarAvailable"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountArticleItem": {
+        "description": "One article entry inside an Official Account `<mmreader>` push message.",
+        "properties": {
+          "articleReadable": {
+            "description": "True when `url` points at `mp.weixin.qq.com` and can be read via `GET /messages/{id}/article?item=<index>`.",
+            "type": "boolean"
+          },
+          "coverUrl": {
+            "description": "Validated `http` or `https` cover image address. Omitted when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "description": "Short summary text carried on the item. Omitted when absent or identical to `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "description": "Zero-based position of this article within the push (`0` is the cover article).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "publishedAt": {
+            "description": "Publication timestamp as RFC 3339 when supplied in `<pub_time>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "Article title. May be empty when the push only carries a link or digest.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Validated `http` or `https` address of the article. Omitted when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "title",
+          "articleReadable"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountFeed": {
+        "description": "Paginated chronological feed of Official Account article pushes.",
+        "properties": {
+          "items": {
+            "description": "Article pushes on this page, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccountFeedItem"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Opaque continuation token for the next page, when older pushes exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scanComplete": {
+            "description": "Populated when `search` is set: `true` if every saved push was scanned or\nthe page filled cleanly, `false` if the per-request scan limit was reached\nbefore filling `limit` so `nextCursor` continues scanning older pushes.\nOmitted when `search` is absent.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountFeedItem": {
+        "description": "One Official Account article push in the chronological feed.",
+        "properties": {
+          "accountId": {
+            "description": "Username of the Official Account that sent this push.",
+            "type": "string"
+          },
+          "accountKind": {
+            "$ref": "#/components/schemas/OfficialAccountKind",
+            "description": "Category of the Official Account (`subscription`, `service`, `other`)."
+          },
+          "accountName": {
+            "description": "Display name of the Official Account.",
+            "type": "string"
+          },
+          "articles": {
+            "description": "Articles contained in this push in order (`0` is the cover article; `1..N-1` are secondary articles).",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccountArticleItem"
+            },
+            "type": "array"
+          },
+          "createdAt": {
+            "description": "When the push message was created, as an RFC 3339 timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageId": {
+            "description": "Message ID to pass to `GET /messages/{id}/article?item=<N>` to read an article.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "messageId",
+          "accountId",
+          "accountName",
+          "accountKind",
+          "articles"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountFeedQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for reading the Official Accounts article feed.",
+        "properties": {
+          "accountId": {
+            "default": null,
+            "description": "Restrict the feed to one Official Account username. Omit for all followed Official Accounts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cursor": {
+            "default": null,
+            "description": "Opaque pagination cursor from an earlier page's `nextCursor`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum number of pushes to return (1 to 200; default 50).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "search": {
+            "default": null,
+            "description": "Optional local text filter matched case-insensitively (with full-width\nfolding and publisher pinyin matching) against saved article titles,\ndigests, URLs and publisher metadata. Whitespace-separated terms use AND\nsemantics. Also accepts `q` and `query` as aliases.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OfficialAccountKind": {
+        "description": "Category of an Official Account.",
+        "oneOf": [
+          {
+            "const": "subscription",
+            "description": "Subscription Account (`service_type == 0`), whose pushes normally appear in the Subscriptions folder.",
+            "type": "string"
+          },
+          {
+            "const": "service",
+            "description": "Service Account (`service_type == 1`), whose pushes appear directly in the chat list.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Any other Official Account service type reported by WeChat.",
+            "type": "string"
+          }
+        ]
+      },
+      "OfficialAccountList": {
+        "description": "Paginated list of followed Official Accounts.",
+        "properties": {
+          "items": {
+            "description": "Followed Official Accounts on this page.",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccount"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Opaque continuation token for the next page, when more accounts match.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Total number of followed Official Accounts matching the filter.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountMenu": {
+        "description": "Parsed custom menu tree for one Official Account from the saved profile.",
+        "properties": {
+          "accountId": {
+            "description": "WeChat username of the Official Account.",
+            "type": "string"
+          },
+          "buttons": {
+            "description": "Top-level custom menu buttons (and their nested child items).",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccountMenuItem"
+            },
+            "type": "array"
+          },
+          "displayName": {
+            "description": "Display name of the Official Account.",
+            "type": "string"
+          },
+          "hasMenu": {
+            "description": "True when the saved metadata advertises at least one custom menu button.",
+            "type": "boolean"
+          },
+          "syncVersion": {
+            "description": "Last attribute sync version stored in `biz_info.sync_version`, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accountId",
+          "displayName",
+          "hasMenu",
+          "buttons"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountMenuClickRequest": {
+        "additionalProperties": false,
+        "description": "Request body for clicking a custom menu button on a followed Official Account.",
+        "properties": {
+          "buttonId": {
+            "description": "Server-assigned button identifier from `GET /official-accounts/{id}/menu`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "description": "Event key of the `click` button from `GET /official-accounts/{id}/menu`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "buttonId",
+          "key"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountMenuItem": {
+        "description": "One top-level custom menu button advertised in an Official Account's `MMBizMenu` metadata.",
+        "properties": {
+          "id": {
+            "description": "Server-assigned menu button identifier, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Click key submitted for `click` buttons. Omitted for other kinds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OfficialAccountMenuItemKind",
+            "description": "Interaction kind of this button."
+          },
+          "name": {
+            "description": "Display label shown on the button.",
+            "type": "string"
+          },
+          "subItems": {
+            "description": "Child menu buttons when `kind` is `group`. Omitted when empty.",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccountSubMenuItem"
+            },
+            "type": "array"
+          },
+          "url": {
+            "description": "Target URL for `view` buttons when valid `http` or `https`. Omitted otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountMenuItemKind": {
+        "description": "Interaction type of an Official Account custom menu item.",
+        "oneOf": [
+          {
+            "const": "group",
+            "description": "Parent menu group containing child buttons (`type == 0`).",
+            "type": "string"
+          },
+          {
+            "const": "click",
+            "description": "Click action sent to the Official Account backend (`type == 1`).",
+            "type": "string"
+          },
+          {
+            "const": "view",
+            "description": "Web link opened in a browser (`type == 2`).",
+            "type": "string"
+          },
+          {
+            "const": "mini_program",
+            "description": "Mini Program launch button (`type == 5`).",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Other menu button type declared by the account.",
+            "type": "string"
+          }
+        ]
+      },
+      "OfficialAccountNoticeTemplate": {
+        "description": "One authorized subscribe-message template returned by WeChat (`subscribemsg`, CGI 2920).",
+        "properties": {
+          "isBan": {
+            "description": "True when this template is banned.",
+            "type": "boolean"
+          },
+          "isOpen": {
+            "description": "True when notifications for this template are enabled.",
+            "type": "boolean"
+          },
+          "settingStatus": {
+            "description": "Raw setting status code reported by WeChat.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "templateId": {
+            "description": "Server-assigned template identifier.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Human-readable template title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "templateId",
+          "title",
+          "settingStatus",
+          "isOpen",
+          "isBan"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountNotices": {
+        "description": "Read-only subscribe-message notification settings for one Official Account.",
+        "properties": {
+          "accountIconUrl": {
+            "description": "Official Account icon URL returned by WeChat, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accountId": {
+            "description": "WeChat username of the Official Account.",
+            "type": "string"
+          },
+          "accountName": {
+            "description": "Official Account display name returned by WeChat, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isOpen": {
+            "description": "Master subscribe-message open state reported by WeChat (`field 11 != 0`).",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Authorized subscribe-message templates for this account.",
+            "items": {
+              "$ref": "#/components/schemas/OfficialAccountNoticeTemplate"
+            },
+            "type": "array"
+          },
+          "notifySwitchStatus": {
+            "description": "Raw notify switch status code reported by WeChat, when present.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wording": {
+            "description": "Localized wording returned by WeChat, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accountId",
+          "isOpen",
+          "items"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountSearchRequest": {
+        "additionalProperties": false,
+        "description": "Request body for searching an Official Account by exact public WeChat ID / alias.",
+        "properties": {
+          "query": {
+            "description": "Exact public WeChat ID / alias of the Official Account to look up.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountSearchResult": {
+        "description": "Public profile and opaque follow handle returned by exact-ID Official Account search.",
+        "properties": {
+          "alias": {
+            "description": "Public WeChat alias when returned.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "displayName": {
+            "description": "Display name returned by WeChat (nickname, alias, or query).",
+            "type": "string"
+          },
+          "existingAccountId": {
+            "description": "Existing local Official Account username (`gh_…`) when `followed` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "description": "Unix timestamp in seconds when `targetRef` expires.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "followed": {
+            "description": "True when this Official Account already matches a followed account in the profile.",
+            "type": "boolean"
+          },
+          "hasMenu": {
+            "description": "True when the account advertises custom menu buttons.",
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OfficialAccountKind",
+            "description": "Category of the Official Account (`subscription`, `service`, `other`)."
+          },
+          "menuItemCount": {
+            "description": "Total count of advertised custom menu buttons.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nickname": {
+            "description": "Account nickname when returned.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Submitted discovery query.",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Account introduction / signature when returned.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetRef": {
+            "description": "Account- and session-bound opaque token to pass to `POST /official-accounts` to follow.\nOmitted if WeChat did not issue a follow ticket.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified": {
+            "description": "True when WeChat's Official Account verification bit is set (`verify_flag & 8`).",
+            "type": "boolean"
+          },
+          "verifyInfo": {
+            "description": "Verification authority or organization description when returned.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "query",
+          "displayName",
+          "kind",
+          "verified",
+          "hasMenu",
+          "menuItemCount",
+          "followed",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountStarRequest": {
+        "additionalProperties": false,
+        "description": "Request body for starring or unstarring a followed Official Account.",
+        "properties": {
+          "starred": {
+            "description": "True to star the Official Account; false to remove the star.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "starred"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountSubMenuItem": {
+        "description": "One second-level menu button under an Official Account menu group.",
+        "properties": {
+          "id": {
+            "description": "Server-assigned menu button identifier, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Click key submitted for `click` buttons. Omitted for other kinds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OfficialAccountMenuItemKind",
+            "description": "Interaction kind of this button."
+          },
+          "name": {
+            "description": "Display label shown on the button.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Target URL for `view` buttons when valid `http` or `https`. Omitted otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "OfficialAccountsQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for listing followed Official Accounts.",
+        "properties": {
+          "cursor": {
+            "default": null,
+            "description": "Opaque pagination cursor from an earlier page's `nextCursor`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OfficialAccountKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Filter by Official Account kind (`subscription`, `service`, `other`)."
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum number of accounts to return (1 to 200; default 50).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "q": {
+            "default": null,
+            "description": "Optional local text filter matched case-insensitively (with full-width\nfolding and Chinese pinyin matching) against name, remark, alias, ID,\nsignature and verification text. Also accepts `search` and `query` as\naliases.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starred": {
+            "default": null,
+            "description": "Filter by starred state when provided.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "OfficialProfileRequest": {
@@ -12093,6 +13258,100 @@
           }
         ]
       },
+      "OwnTextStatus": {
+        "description": "The logged-in account's currently active 24-hour personal text status.",
+        "properties": {
+          "createdAt": {
+            "description": "When the status was created, as an RFC 3339 UTC timestamp.",
+            "type": "string"
+          },
+          "expiresAt": {
+            "description": "When the status expires (24 hours after creation), as an RFC 3339 UTC timestamp.",
+            "type": "string"
+          },
+          "iconId": {
+            "description": "Icon ID from WeChat's icon catalog, such as `1011` or `userdefine`.",
+            "type": "string"
+          },
+          "iconLabel": {
+            "description": "Display label for the icon, such as `Coffee` or a custom `userdefine` title.",
+            "type": "string"
+          },
+          "statusId": {
+            "description": "Server-assigned status ID.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Status text, or empty string for an icon-only status.",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/TextStatusVisibility",
+            "description": "Who can see this status, as stored by WeChat."
+          }
+        },
+        "required": [
+          "statusId",
+          "iconId",
+          "iconLabel",
+          "text",
+          "visibility",
+          "createdAt",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "OwnTextStatusClearResult": {
+        "description": "Outcome of clearing the logged-in account's active personal text status.",
+        "properties": {
+          "accountId": {
+            "description": "ID of the account.",
+            "type": "string"
+          },
+          "cleared": {
+            "description": "True when an active status was ended; false when no status was active.",
+            "type": "boolean"
+          },
+          "clearedStatusId": {
+            "description": "Status ID that was ended, or null when no status was active.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accountId",
+          "cleared",
+          "clearedStatusId"
+        ],
+        "type": "object"
+      },
+      "OwnTextStatusView": {
+        "description": "Live read of the logged-in account's current personal text status.",
+        "properties": {
+          "accountId": {
+            "description": "ID of the account.",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OwnTextStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Currently active status, or null when no status is active."
+          }
+        },
+        "required": [
+          "accountId",
+          "status"
+        ],
+        "type": "object"
+      },
       "OwnedMediaSource": {
         "description": "A file uploaded to the daemon, ready to be sent.",
         "properties": {
@@ -12159,7 +13418,7 @@
             ]
           },
           "kind": {
-            "description": "Only list chats of this kind: `direct`, `group` or `system`.",
+            "description": "Only list chats (or messages from chats) of this kind: `direct`, `group` or `system`.",
             "type": [
               "string",
               "null"
@@ -13246,6 +14505,37 @@
         ],
         "type": "object"
       },
+      "SetOwnTextStatusInput": {
+        "additionalProperties": false,
+        "description": "Request to publish or replace the logged-in account's 24-hour personal status.",
+        "properties": {
+          "iconId": {
+            "description": "Active icon ID from `GET /profile/status/icons`, such as `1011` or `userdefine`.",
+            "type": "string"
+          },
+          "iconLabel": {
+            "description": "Optional icon display label. Required when `iconId` is `userdefine`; when omitted\nfor a standard catalog icon, the icon's official catalog label is used.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "default": "",
+            "description": "Status text, up to 2000 half-width units (ASCII counts as 1, non-ASCII as 2).\nMay be omitted or empty for an icon-only status.",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/TextStatusVisibilityInput",
+            "description": "Who can see this status. Required on every publish so visibility is always explicit."
+          }
+        },
+        "required": [
+          "iconId",
+          "visibility"
+        ],
+        "type": "object"
+      },
       "ShareSendRequest": {
         "description": "A share card to send: a link with a title, an optional description and an optional thumbnail\naddress. Nothing is fetched from the linked page.",
         "oneOf": [
@@ -14191,6 +15481,24 @@
         ],
         "type": "object"
       },
+      "TemplateNotificationField": {
+        "description": "One label/value row inside a WeChat template notification card.",
+        "properties": {
+          "label": {
+            "description": "Field label (may be empty for standalone value rows).",
+            "type": "string"
+          },
+          "value": {
+            "description": "Field value.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "value"
+        ],
+        "type": "object"
+      },
       "TextMentionPosition": {
         "additionalProperties": false,
         "description": "UTF-16 offsets into the submitted text, with an exclusive end.",
@@ -14245,6 +15553,284 @@
           }
         },
         "type": "object"
+      },
+      "TextStatusIcon": {
+        "description": "One active status icon selectable when setting a personal text status.",
+        "properties": {
+          "customLabelAllowed": {
+            "description": "True when this icon supports a caller-chosen custom label (`userdefine`).",
+            "type": "boolean"
+          },
+          "groupId": {
+            "description": "Identifier of the category group this icon belongs to.",
+            "type": "string"
+          },
+          "groupName": {
+            "description": "Display name of the category group.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Icon ID to pass as `iconId` when setting a status.",
+            "type": "string"
+          },
+          "label": {
+            "description": "Localized display label returned by WeChat.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "groupId",
+          "groupName",
+          "customLabelAllowed"
+        ],
+        "type": "object"
+      },
+      "TextStatusIconCatalog": {
+        "description": "Live catalog of active personal text-status icons returned by WeChat.",
+        "properties": {
+          "accountId": {
+            "description": "ID of the account.",
+            "type": "string"
+          },
+          "groups": {
+            "description": "Non-empty active icon groups in display order.",
+            "items": {
+              "$ref": "#/components/schemas/TextStatusIconGroup"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accountId",
+          "groups"
+        ],
+        "type": "object"
+      },
+      "TextStatusIconGroup": {
+        "description": "One category of active personal text-status icons.",
+        "properties": {
+          "icons": {
+            "description": "Active icons in display order.",
+            "items": {
+              "$ref": "#/components/schemas/TextStatusIcon"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Category group identifier.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Localized display name of the category group.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "icons"
+        ],
+        "type": "object"
+      },
+      "TextStatusVisibility": {
+        "description": "Who can see a personal 24-hour text status.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Visible to all contacts allowed by your contact privacy settings.",
+            "properties": {
+              "kind": {
+                "const": "everyone",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible only to this account.",
+            "properties": {
+              "kind": {
+                "const": "only_me",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible only to these contacts and contacts carrying these labels.",
+            "properties": {
+              "kind": {
+                "const": "visible_to",
+                "type": "string"
+              },
+              "labelIds": {
+                "default": [],
+                "description": "Contact label IDs allowed to see this status, from `GET /contact-labels`.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "users": {
+                "default": [],
+                "description": "WeChat IDs allowed to see this status.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "users",
+              "labelIds"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible to all contacts except these contacts and contacts carrying these labels.",
+            "properties": {
+              "kind": {
+                "const": "hidden_from",
+                "type": "string"
+              },
+              "labelIds": {
+                "default": [],
+                "description": "Contact label IDs excluded from seeing this status, from `GET /contact-labels`.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "users": {
+                "default": [],
+                "description": "WeChat IDs excluded from seeing this status.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "users",
+              "labelIds"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TextStatusVisibilityInput": {
+        "description": "Who can see a personal 24-hour text status.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Visible to all contacts allowed by your contact privacy settings.",
+            "properties": {
+              "kind": {
+                "const": "everyone",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible only to this account.",
+            "properties": {
+              "kind": {
+                "const": "only_me",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible only to these contacts and contacts carrying these labels.",
+            "properties": {
+              "kind": {
+                "const": "visible_to",
+                "type": "string"
+              },
+              "labelIds": {
+                "default": [],
+                "description": "Contact label IDs allowed to see this status, from `GET /contact-labels`.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "users": {
+                "default": [],
+                "description": "WeChat IDs allowed to see this status.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Visible to all contacts except these contacts and contacts carrying these labels.",
+            "properties": {
+              "kind": {
+                "const": "hidden_from",
+                "type": "string"
+              },
+              "labelIds": {
+                "default": [],
+                "description": "Contact label IDs excluded from seeing this status, from `GET /contact-labels`.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "users": {
+                "default": [],
+                "description": "WeChat IDs excluded from seeing this status.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ThreadUnreadMark": {
         "description": "Result of marking a chat unread.",
@@ -14327,7 +15913,7 @@
             "type": "string"
           },
           "scopes": {
-            "description": "Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls` or `admin`.",
+            "description": "Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls`, `admin`,\nor the opt-in unsafe scopes `unsafe-rpc`, `unsafe-read` and `unsafe-save`. Only the owner\ntoken may mint tokens (including unsafe scopes), so refusing the owner token on `/unsafe/*`\nis an accident guard rather than a security boundary against a holder of the owner token.",
             "items": {
               "type": "string"
             },
@@ -14376,7 +15962,22 @@
           },
           {
             "const": "admin",
-            "description": "Manage accounts, profile, groups, contacts, pins and mutes. Grants all other\naccount scopes on allowed accounts, but never managing tokens or stopping the daemon.",
+            "description": "Manage accounts, profile, groups, contacts, pins and mutes. Grants all other\naccount scopes on allowed accounts, but never managing tokens, stopping the daemon,\nor calling `/unsafe/*` routes.",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-rpc",
+            "description": "Opt-in unsafe scope for sending raw authenticated WeChat requests (`POST /unsafe/rpc`).\nNever implied by `send`, `admin`, or the default owner token (the owner token can mint\ntokens with this scope, so refusing it directly is an accident guard, not a boundary).",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-read",
+            "description": "Opt-in unsafe scope for reading unrecognized pushes and raw stored non-call messages\n(`GET /unsafe/pushes/*`, `POST /unsafe/pushes/{id}/ack`, `GET /unsafe/messages/{id}/raw`).\nNever implied by `read`, `admin`, or the default owner token.",
+            "type": "string"
+          },
+          {
+            "const": "unsafe-save",
+            "description": "Opt-in unsafe scope for writing and undoing local message projections under\n`/v1/accounts/{account}/unsafe/projections/*`. Never implied by `send`, `admin`,\nor the default owner token.",
             "type": "string"
           }
         ]
@@ -14655,6 +16256,1049 @@
           "status"
         ],
         "type": "object"
+      },
+      "UnsafeMessageProjectionRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/projections/messages`.",
+        "properties": {
+          "content": {
+            "description": "Stored UTF-8 message content or XML (max 4 MiB; never logged or stored in sidecar).\nCall/VoIP signaling XML is refused.",
+            "type": "string"
+          },
+          "createTime": {
+            "description": "Message creation timestamp in Unix seconds (must be positive).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/MessageDirection",
+            "description": "Whether the projected message is outgoing or incoming."
+          },
+          "messageType": {
+            "description": "Stored WeChat message type (`1, 3, 34, 42, 43, 47, 48, 49, 66, 67, 10000`).\nType `50` (calls), `51`, and `10002` are refused.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "senderId": {
+            "description": "Sender username. Defaults to the account's own username for outgoing messages and\n`threadId` for 1:1 incoming messages; required for incoming group messages (except type 10000).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverId": {
+            "description": "Non-zero WeChat server message ID as an unsigned 64-bit decimal string.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Optional raw `<msgsource>...</msgsource>` XML (max 64 KiB; call/VoIP XML is refused).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourcePushId": {
+            "description": "Optional push ID (`push_...` or `retained_...`) tying this projection to an unrecognized push\nso repeating the same handler call is idempotent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "default": "",
+            "description": "Optional chat-list preview summary (max 64 KiB; defaults from content/XML when omitted or empty).",
+            "type": "string"
+          },
+          "threadId": {
+            "description": "Target chat ID (`wxid_...`, `...@chatroom`, `gh_...`, `...@openim`, etc.).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "direction",
+          "messageType",
+          "serverId",
+          "createTime",
+          "content"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageProjectionResponse": {
+        "description": "Response from `POST /v1/accounts/{a}/unsafe/projections/messages`.",
+        "properties": {
+          "createTime": {
+            "description": "Stored creation timestamp in Unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "created": {
+            "description": "True when this request wrote the row; false on an idempotent repeat.",
+            "type": "boolean"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/MessageDirection",
+            "description": "Direction of the projected message."
+          },
+          "localType": {
+            "description": "Stored 64-bit `local_type` combining the app subtype and message type as a decimal string.",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Public message ID in the official profile.",
+            "type": "string"
+          },
+          "messageType": {
+            "description": "Stored WeChat message type.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "description": "Event origin recorded on `message.committed` (`\"unsafe_local\"`).",
+            "type": "string"
+          },
+          "projectionId": {
+            "description": "Stable local projection ID (`uproj_...`) used for `DELETE /unsafe/projections/{id}`.",
+            "type": "string"
+          },
+          "serverId": {
+            "description": "Server message ID stored on the row.",
+            "type": "string"
+          },
+          "sourcePushId": {
+            "description": "Unrecognized push ID linked to this projection, when supplied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "Chat ID where the message was projected.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectionId",
+          "messageId",
+          "threadId",
+          "serverId",
+          "direction",
+          "messageType",
+          "localType",
+          "createTime",
+          "origin",
+          "created"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageProjectionUndoResponse": {
+        "description": "Response from `DELETE /v1/accounts/{a}/unsafe/projections/{id}`.",
+        "properties": {
+          "deleted": {
+            "description": "True when a message row was removed from the official profile; false if it was already absent.",
+            "type": "boolean"
+          },
+          "messageId": {
+            "description": "Public message ID of the removed row (empty if the row was never written before interruption).",
+            "type": "string"
+          },
+          "origin": {
+            "description": "Event origin recorded on `thread.updated` (`\"unsafe_local\"`).",
+            "type": "string"
+          },
+          "projectionId": {
+            "description": "Projection ID that was undone.",
+            "type": "string"
+          },
+          "threadId": {
+            "description": "Chat ID whose session summary was repaired after removal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectionId",
+          "messageId",
+          "threadId",
+          "deleted",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "UnsafeMessageRawResponse": {
+        "description": "Raw stored payload of a saved non-call message returned by `GET /v1/accounts/{a}/unsafe/messages/{id}/raw`.",
+        "properties": {
+          "contentBase64": {
+            "description": "Standard base64-encoded raw stored content bytes, when non-UTF-8 or binary bytes are present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contentText": {
+            "description": "Raw stored UTF-8 content (such as XML), when stored as text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createTime": {
+            "description": "Unix creation timestamp in seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "localType": {
+            "description": "Raw official `local_type` integer as a decimal string.",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Public message ID.",
+            "type": "string"
+          },
+          "messageType": {
+            "description": "Base WeChat message type (never type 50 call records).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outgoing": {
+            "description": "Whether the message was sent by this account, when known.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sender": {
+            "description": "Sender username, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverId": {
+            "description": "WeChat server message ID as a decimal string, when present on the stored row.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Raw stored `message_source` XML field, when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "description": "Thread/chat ID containing the message, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "messageId",
+          "messageType",
+          "localType",
+          "createTime"
+        ],
+        "type": "object"
+      },
+      "UnsafePushAckOutcome": {
+        "description": "Outcome recorded when explicitly acknowledging an unrecognized push.",
+        "oneOf": [
+          {
+            "const": "handled",
+            "description": "Handler ran and handled the push (for example via a follow-up RPC).",
+            "type": "string"
+          },
+          {
+            "const": "projected",
+            "description": "Handler projected the push into the local profile.",
+            "type": "string"
+          },
+          {
+            "const": "ignored",
+            "description": "Handler or operator chose to ignore the push.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushAckRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/pushes/{id}/ack`.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/UnsafePushAckOutcome",
+            "default": "handled",
+            "description": "Outcome recorded on the acknowledged push (`handled`, `projected`, or `ignored`; default `handled`)."
+          }
+        },
+        "type": "object"
+      },
+      "UnsafePushAckResponse": {
+        "description": "Response returned by `POST /v1/accounts/{a}/unsafe/pushes/{id}/ack`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when acknowledged.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Acknowledged push ID.",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/UnsafePushAckOutcome",
+            "description": "Recorded outcome."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Resulting push state (`handled`)."
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "outcome",
+          "acknowledgedAt"
+        ],
+        "type": "object"
+      },
+      "UnsafePushDetailResponse": {
+        "description": "Full decrypted push returned by `GET /v1/accounts/{a}/unsafe/pushes/{id}`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBase64": {
+            "description": "Standard base64-encoded raw push bytes (never written to logs or the official profile).",
+            "type": "string"
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payloadOmitted": {
+            "description": "Always `false` on detail reads (inline omission only applies to SSE stream frames).",
+            "type": "boolean"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes",
+          "payloadBase64",
+          "payloadOmitted"
+        ],
+        "type": "object"
+      },
+      "UnsafePushItem": {
+        "description": "Metadata for one unrecognized push (never carries raw payload bytes).",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes"
+        ],
+        "type": "object"
+      },
+      "UnsafePushItemState": {
+        "description": "State of an individual unrecognized push item.",
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "Unacknowledged live push awaiting a handler.",
+            "type": "string"
+          },
+          {
+            "const": "handled",
+            "description": "Explicitly acknowledged live push retained until evicted.",
+            "type": "string"
+          },
+          {
+            "const": "retained",
+            "description": "Read-only pre-switch retained skipped control sample.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushListQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "properties": {
+          "cursor": {
+            "default": null,
+            "description": "Pagination cursor (decimal sequence number from `nextCursor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "includeRetained": {
+            "default": null,
+            "description": "Also include read-only pre-switch retained skipped controls (`skipped-control:` / `favorite-skipped:`); default false.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum number of live inbox items to return (1..=512; default 100).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Filter by state: `pending` (default), `handled`, or `all`."
+          }
+        },
+        "type": "object"
+      },
+      "UnsafePushListResponse": {
+        "description": "Metadata list returned by `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "properties": {
+          "evictedCount": {
+            "description": "Cumulative count of unacknowledged pushes evicted by the 512-entry or 30-day retention limits.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "description": "Matching unrecognized push metadata entries (never contains raw bytes).",
+            "items": {
+              "$ref": "#/components/schemas/UnsafePushItem"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Decimal sequence cursor for the next page of live inbox items, when more may follow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingCount": {
+            "description": "Current count of unacknowledged live inbox pushes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retainedTruncated": {
+            "default": false,
+            "description": "True when `includeRetained=true` omitted additional pre-switch retained samples because the page limit or scan cap was reached.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "pendingCount",
+          "evictedCount",
+          "retainedTruncated"
+        ],
+        "type": "object"
+      },
+      "UnsafePushSource": {
+        "description": "Source subsystem that captured an unrecognized push (call signaling is always excluded).",
+        "oneOf": [
+          {
+            "const": "sync_control",
+            "description": "Skipped NewSync, contact, or OpenIM sync command.",
+            "type": "string"
+          },
+          {
+            "const": "moments_control",
+            "description": "Skipped Moments sync command or staged reply.",
+            "type": "string"
+          },
+          {
+            "const": "favorite_control",
+            "description": "Skipped Favorites sync command.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported_message",
+            "description": "Saved incoming type-49 app message whose subtype this build did not parse.",
+            "type": "string"
+          },
+          {
+            "const": "retained_sync_control",
+            "description": "Read-only pre-switch retained skipped sync control (`includeRetained=true`).",
+            "type": "string"
+          },
+          {
+            "const": "retained_favorite_control",
+            "description": "Read-only pre-switch retained skipped favorite command (`includeRetained=true`).",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushState": {
+        "description": "State filter for `GET /v1/accounts/{a}/unsafe/pushes`.",
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "Only unacknowledged pushes currently awaiting a handler.",
+            "type": "string"
+          },
+          {
+            "const": "handled",
+            "description": "Only explicitly acknowledged pushes still kept by retention.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Both pending and acknowledged live inbox pushes.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafePushStreamEvent": {
+        "description": "One `event: push` frame emitted on `GET /v1/accounts/{a}/unsafe/pushes/stream`.",
+        "properties": {
+          "acknowledgedAt": {
+            "description": "RFC 3339 timestamp when explicitly acknowledged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appMessageType": {
+            "description": "Type-49 app message subtype when applicable.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "classification": {
+            "description": "Non-sensitive classification label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commandId": {
+            "description": "Sync command ID when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable push identifier (`push_<20-digit-seq>` for live inbox items, or `retained_*` when reading pre-switch retained samples).",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "Saved message ID when `source` is `unsupported_message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageType": {
+            "description": "AddMsg message type when applicable.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operationIds": {
+            "description": "Status operation IDs when applicable.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsafePushAckOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Outcome recorded when explicitly acknowledged."
+          },
+          "payloadBase64": {
+            "description": "Standard base64-encoded raw bytes when `payloadBytes <= 512 KiB`; omitted when `payloadOmitted` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payloadBytes": {
+            "description": "Byte length of the raw sealed payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payloadOmitted": {
+            "description": "True when the raw payload exceeded 512 KiB and must be fetched via `GET /unsafe/pushes/{id}`.",
+            "type": "boolean"
+          },
+          "peerKind": {
+            "description": "Peer category label when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Non-sensitive reason label recorded when skipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "description": "RFC 3339 timestamp when the push was recorded (omitted when unavailable on pre-switch retained rows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "description": "True when this entry is a read-only pre-switch retained sample rather than a live inbox push.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Monotonic per-account sequence number (`0` for pre-switch retained samples).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/UnsafePushSource",
+            "description": "Subsystem that captured the push."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UnsafePushItemState",
+            "description": "Delivery state: `pending`, `handled`, or `retained` (read-only pre-switch sample)."
+          },
+          "stream": {
+            "description": "Logical sync stream or source bucket (`message`, `openim`, `moments`, `favorites`, `saved_message`).",
+            "type": "string"
+          },
+          "systemKind": {
+            "description": "Non-sensitive system-message discriminator when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "source",
+          "stream",
+          "state",
+          "retained",
+          "payloadBytes",
+          "payloadOmitted"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcBaseRequestMode": {
+        "description": "Whether the caller supplies protobuf field 1 (`BaseRequest`) or asks the daemon to prepend it.",
+        "oneOf": [
+          {
+            "const": "caller",
+            "description": "Send the caller's decoded request bytes verbatim.",
+            "type": "string"
+          },
+          {
+            "const": "prepend_field_1",
+            "description": "Build protobuf field 1 (`BaseRequest`) from the active session's device and UIN and prepend it ahead of the caller's bytes.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnsafeRpcRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/accounts/{a}/unsafe/rpc`.\n\nUNSUPPORTED — ADVANCED USE ONLY. Sends raw bytes on the live signed-in WeChat session with\nno blocklist. Messages, posts, setting changes and financial requests take effect immediately,\nand sign-in, renewal or sign-out requests can desynchronize or break the daemon session.",
+        "properties": {
+          "baseRequest": {
+            "$ref": "#/components/schemas/UnsafeRpcBaseRequestMode",
+            "default": "caller",
+            "description": "Whether the caller provides protobuf field 1 (`caller`) or asks the daemon to prepend `BaseRequest` (`prepend_field_1`)."
+          },
+          "baseRequestScene": {
+            "default": null,
+            "description": "Scene number placed inside the prepended `BaseRequest` when `baseRequest` is `prepend_field_1`. Defaults to `0`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bodyBase64": {
+            "description": "Standard base64-encoded request payload bytes (max 512 KiB decoded). Never logged or stored.",
+            "type": "string"
+          },
+          "cgi": {
+            "description": "Non-zero WeChat command number for the authenticated short-link envelope.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Short-link path starting with `/` (ASCII printable, no query, fragment or `..`, max 256 bytes).",
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "default": null,
+            "description": "Per-request transport timeout in seconds (`1..=60`, default `30`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transport": {
+            "$ref": "#/components/schemas/UnsafeRpcTransport",
+            "default": "short",
+            "description": "Transport to use (`short` only; `long` returns `400 unsupported_transport`)."
+          }
+        },
+        "required": [
+          "cgi",
+          "path",
+          "bodyBase64"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcResponse": {
+        "description": "Verified raw reply returned by `POST /v1/accounts/{a}/unsafe/rpc`.",
+        "properties": {
+          "cgi": {
+            "description": "Command number echoed from the request.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cookieUpdated": {
+            "description": "True when the verified outer envelope carried a non-empty updated session cookie that was saved.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Short-link path echoed from the request.",
+            "type": "string"
+          },
+          "replyBase64": {
+            "description": "Standard base64-encoded decrypted reply payload bytes (max 4 MiB decoded). Never logged or stored.",
+            "type": "string"
+          },
+          "replyBytes": {
+            "description": "Byte length of the decoded reply payload.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/UnsafeRpcTransport",
+            "description": "Transport that carried the exchange."
+          }
+        },
+        "required": [
+          "transport",
+          "cgi",
+          "path",
+          "replyBase64",
+          "replyBytes",
+          "cookieUpdated"
+        ],
+        "type": "object"
+      },
+      "UnsafeRpcTransport": {
+        "description": "Transport used to deliver a raw WeChat request.",
+        "oneOf": [
+          {
+            "const": "short",
+            "description": "Authenticated short-link HTTP-over-MMTLS exchange (the only transport supported in v1).",
+            "type": "string"
+          },
+          {
+            "const": "long",
+            "description": "Persistent long-link push socket (reserved for future use; currently rejected with `unsupported_transport`).",
+            "type": "string"
+          }
+        ]
       },
       "UpdateAccountRequest": {
         "additionalProperties": false,
@@ -14969,7 +17613,7 @@
     },
     "/v1/accounts/{a}/account-operations/{id}": {
       "delete": {
-        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "cancelAccountOperation",
         "parameters": [
           {
@@ -15026,7 +17670,7 @@
         ]
       },
       "get": {
-        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "getAccountOperation",
         "parameters": [
           {
@@ -18123,7 +20767,7 @@
             ]
           }
         ],
-        "summary": "List saved favorites, newest change first. Reading the first page also starts reading changes from WeChat in the background.",
+        "summary": "List saved favorites, newest change first, or search saved favorites locally with search without syncing from WeChat. Without search, reading the first page also starts reading changes from WeChat in the background.",
         "tags": [
           "favorites"
         ],
@@ -21739,6 +24383,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "messageArticleQuery",
+            "schema": {
+              "$ref": "#/components/schemas/MessageArticleQuery"
+            },
+            "style": "form"
           }
         ],
         "responses": {
@@ -22982,7 +25636,7 @@
             ]
           }
         ],
-        "summary": "List the feed, one person's album or the posts they pinned to it, newest first; the first page is read from WeChat and stored in the profile.",
+        "summary": "List the feed, one person's album or the posts they pinned to it, newest first, or locally search saved posts in sns.db with search without contacting WeChat. Without search, the first page is read from WeChat and stored in the profile.",
         "tags": [
           "moments"
         ],
@@ -23777,10 +26431,721 @@
         ]
       }
     },
+    "/v1/accounts/{a}/official-accounts": {
+      "get": {
+        "operationId": "listOfficialAccounts",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "officialAccountsQuery",
+            "schema": {
+              "$ref": "#/components/schemas/OfficialAccountsQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccountList"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List followed Official Accounts from the saved profile, with optional kind, star and search filters.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountList"
+          }
+        ]
+      },
+      "post": {
+        "operationId": "followOfficialAccount",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FollowOfficialAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Follow an Official Account using either an opaque search targetRef or a direct Official Account ID.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/FollowOfficialAccountRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/feed": {
+      "get": {
+        "operationId": "officialAccountsFeed",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "officialAccountFeedQuery",
+            "schema": {
+              "$ref": "#/components/schemas/OfficialAccountFeedQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccountFeed"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read saved Official Account article pushes in newest-first order, with optional local text search and per-item expansion for multi-article pushes.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountFeed"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/search": {
+      "post": {
+        "operationId": "searchOfficialAccounts",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfficialAccountSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccountSearchResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Search for an Official Account by exact public WeChat ID or alias and return a session-bound follow handle.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountSearchRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountSearchResult"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}": {
+      "delete": {
+        "operationId": "unfollowOfficialAccount",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Unfollow a saved Official Account while retaining its local chat history.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "getOfficialAccount",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccount"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Show one followed Official Account's profile, flags and menu summary from the saved profile.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccount"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}/menu": {
+      "get": {
+        "operationId": "officialAccountMenu",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccountMenu"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read the parsed custom menu tree for one saved Official Account from the profile.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountMenu"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}/menu-clicks": {
+      "post": {
+        "operationId": "clickOfficialAccountMenu",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfficialAccountMenuClickRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Trigger one custom menu click button on a followed Official Account.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountMenuClickRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}/notices": {
+      "get": {
+        "operationId": "officialAccountNotices",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccountNotices"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read subscribe-message notification settings for one saved Official Account from WeChat (read-only).",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountNotices"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}/refresh": {
+      "post": {
+        "operationId": "refreshOfficialAccount",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialAccount"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Fetch the latest public attributes and menu metadata for one followed Official Account from WeChat and update the saved profile.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OfficialAccount"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/official-accounts/{id}/star": {
+      "put": {
+        "operationId": "setOfficialAccountStarred",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Official Account username (for example `gh_...` or a verified service ID).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OfficialAccountStarRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeOperation"
+                }
+              }
+            },
+            "description": "Accepted. The work continues in the background."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Star or unstar a followed Official Account.",
+        "tags": [
+          "official-accounts"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/OfficialAccountStarRequest"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeOperation"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/operations/{id}": {
       "delete": {
         "deprecated": true,
-        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "cancelOperation",
         "parameters": [
           {
@@ -23838,7 +27203,7 @@
       },
       "get": {
         "deprecated": true,
-        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
+        "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin.",
         "operationId": "getOperation",
         "parameters": [
           {
@@ -24413,6 +27778,228 @@
         "summary": "Revoke the logged-in account's previous personal QR code link and return the newly issued QR code image with updated x-qr-code-url header.",
         "tags": [
           "profile"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/profile/status": {
+      "delete": {
+        "operationId": "clearOwnTextStatus",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnTextStatusClearResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "End the logged-in account's currently active 24-hour personal text status. Repeating when no status is active is a harmless no-op, so it takes no Idempotency-Key.",
+        "tags": [
+          "profile"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OwnTextStatusClearResult"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "ownTextStatus",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnTextStatusView"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read the logged-in account's currently active 24-hour personal text status live from WeChat.",
+        "tags": [
+          "profile"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OwnTextStatusView"
+          }
+        ]
+      },
+      "put": {
+        "operationId": "setOwnTextStatus",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetOwnTextStatusInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnTextStatus"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Publish or replace the logged-in account's 24-hour personal text status with an explicit visibility audience. Requires Idempotency-Key; an encrypted publish receipt is kept for 7 days so retries never publish twice.",
+        "tags": [
+          "profile"
+        ],
+        "x-agent-wechat-sdk-request": [
+          {
+            "$ref": "#/components/schemas/SetOwnTextStatusInput"
+          }
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/OwnTextStatus"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/profile/status/icons": {
+      "get": {
+        "operationId": "textStatusIcons",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextStatusIconCatalog"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Fetch the live catalog of active personal text-status icons grouped by category from WeChat.",
+        "tags": [
+          "profile"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/TextStatusIconCatalog"
+          }
         ]
       }
     },
@@ -26462,6 +30049,473 @@
         ]
       }
     },
+    "/v1/accounts/{a}/unsafe/messages/{id}/raw": {
+      "get": {
+        "operationId": "unsafeMessageRaw",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageRawResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Read raw stored XML/content and source metadata for one saved non-call message. Refuses recalled messages, type-50 call records, and VoIP signaling XML.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/projections/messages": {
+      "post": {
+        "operationId": "unsafeProjectMessage",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafeMessageProjectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageProjectionResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-save"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Save one outgoing or incoming message locally into the exclusively owned official profile with body-free sidecar provenance and origin unsafe_local (unread=false, no sync cursor change, no downloads or network calls, ignored by OpenClaw). Refuses type 50 and VoIP XML. Real sync always wins over a projected row. Disabled by default (allowUnsafeProtocol = true), refuses the owner token and admin, requires scope unsafe-save. Saved items cannot be undone without a backup once superseded by real sync or copied elsewhere.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/projections/{id}": {
+      "delete": {
+        "operationId": "unsafeUndoProjection",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unsafe local projection ID (`uproj_...`), from `POST /unsafe/projections/messages`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeMessageProjectionUndoResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-save"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Undo one active local message projection created by POST /unsafe/projections/messages, restoring the chat summary. Refuses any message that does not carry an active unsafe-projection record or has already been superseded by real sync (409 unsafe_projection_superseded). Never recalls a message on WeChat.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes": {
+      "get": {
+        "operationId": "unsafePushesList",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "unsafePushListQuery",
+            "schema": {
+              "$ref": "#/components/schemas/UnsafePushListQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: List metadata (never raw bytes) for unrecognized non-call pushes in the account's sidecar inbox. Pre-switch skipped controls are excluded unless includeRetained=true.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/stream": {
+      "get": {
+        "operationId": "unsafePushesStream",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "description": "Server-sent events. Each event's data is a UnsafePushStreamEvent JSON object.",
+                  "type": "string"
+                },
+                "x-agent-wechat-event-schema": {
+                  "$ref": "#/components/schemas/UnsafePushStreamEvent"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: One-way SSE stream of unrecognized non-call pushes captured while allowUnsafeProtocol = true (kept sealed in the sidecar, never written to the official profile). Emits event: hello followed by at-least-once event: push frames for all unacknowledged pushes (inline up to 512 KiB; larger items set payloadOmitted=true). Reading or disconnecting never acknowledges a push. Handlers only see pushes this build does not handle and never override built-in processing; future releases that learn a push take over automatically.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/{id}": {
+      "get": {
+        "operationId": "unsafePushGet",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unrecognized push ID, from `GET /unsafe/pushes` or the push stream.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushDetailResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Decrypt and return the raw bytes of one unrecognized non-call push from the sidecar (returns 410 unsafe_push_expired if evicted by retention). Reading does not acknowledge the push.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/pushes/{id}/ack": {
+      "post": {
+        "operationId": "unsafePushAck",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unrecognized push ID, from `GET /unsafe/pushes` or the push stream.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafePushAckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafePushAckResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-read"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Explicitly and idempotently mark one unrecognized live push handled so it stops replaying on reconnect and returns to normal per-form retention bounds.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
+    "/v1/accounts/{a}/unsafe/rpc": {
+      "post": {
+        "operationId": "unsafeRpc",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repeating a request with the same key returns the original result instead of repeating the work.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsafeRpcRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsafeRpcResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "unsafe-rpc"
+            ]
+          }
+        ],
+        "summary": "UNSUPPORTED: Send raw bytes on the signed-in short-link session with no blocklist and return the raw reply. Disabled by default (set schemaVersion = 1 and allowUnsafeProtocol = true in ~/.config/agent-wechat/server/config.toml, $XDG_CONFIG_HOME/agent-wechat/server/config.toml, or --server-config / AGENT_WECHAT_SERVER_CONFIG), refuses the owner token and admin, requires scope unsafe-rpc and Idempotency-Key. Messages, posts, setting changes and financial requests take effect immediately; sign-in, renewal or sign-out requests can break the live daemon session. Never retried automatically; request and reply bytes are never logged or stored.",
+        "tags": [
+          "unsafe"
+        ],
+        "x-agent-wechat-scope": "exact scope only (owner token and admin refused; requires allowUnsafeProtocol)",
+        "x-agent-wechat-unsafe": true
+      }
+    },
     "/v1/accounts/{a}/uploads": {
       "post": {
         "operationId": "uploadSource",
@@ -26919,6 +30973,10 @@
       "name": "mini-programs"
     },
     {
+      "description": "Followed Official Accounts, their profile attributes and aggregated article pushes.",
+      "name": "official-accounts"
+    },
+    {
       "description": "Moments: the feed, albums, posts, their photos and videos, notices, likes and comments.",
       "name": "moments"
     },
@@ -26937,6 +30995,10 @@
     {
       "description": "API tokens, which only the owner token can manage.",
       "name": "tokens"
+    },
+    {
+      "description": "Opt-in unsupported advanced routes (disabled by default; require allowUnsafeProtocol = true and dedicated unsafe-* scopes; refuse the owner token and admin).",
+      "name": "unsafe"
     }
   ]
 }

@@ -77,6 +77,7 @@
 //!   interruption without it has an unknown outcome.
 
 pub mod business;
+pub mod text_status;
 
 pub mod calls;
 pub mod channels_card;
@@ -105,12 +106,16 @@ pub mod moments;
 pub mod msg_translate;
 pub mod music_card;
 mod notice;
+pub mod official_accounts;
 pub mod openim;
 pub mod own_profile;
 mod partial_quote;
 pub mod pat;
 pub mod payments;
+pub mod raw_rpc;
 pub use openim::{OpenImContact, OpenImServiceError};
+pub mod clawbot;
+pub use raw_rpc::{RawRpcReply, RawRpcReplyTooLarge, RawRpcRequest};
 pub mod protobuf;
 pub mod push;
 pub mod quote_send;

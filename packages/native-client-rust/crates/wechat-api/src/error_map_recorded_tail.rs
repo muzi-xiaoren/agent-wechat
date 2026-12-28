@@ -111,6 +111,31 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
     (codes::NORMAL_VIDEO_SIZE_LIMIT, 500, "operation_failed"),
     (codes::NOT_FOUND, 404, "not_found"),
     (
+        codes::OFFICIAL_ACCOUNT_NOT_FOUND,
+        404,
+        "official_account_not_found",
+    ),
+    (
+        codes::OFFICIAL_ACCOUNT_REPLY_INVALID,
+        502,
+        "official_account_reply_invalid",
+    ),
+    (
+        codes::OFFICIAL_ACCOUNT_TARGET_INVALID,
+        400,
+        "official_account_target_invalid",
+    ),
+    (
+        codes::OFFICIAL_ACCOUNT_TARGET_STALE,
+        409,
+        "official_account_target_stale",
+    ),
+    (
+        codes::OFFICIAL_ACCOUNT_UPSTREAM_REJECTED,
+        502,
+        "official_account_upstream_rejected",
+    ),
+    (
         codes::OFFICIAL_PROFILE_AMBIGUOUS,
         409,
         "official_profile_ambiguous",
@@ -557,6 +582,8 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         "operation_failed",
     ),
     (codes::TEXT_SEND_ADMISSION_REVOKED, 500, "operation_failed"),
+    (codes::TEXT_STATUS_REJECTED, 502, "text_status_rejected"),
+    (codes::TEXT_STATUS_UNCERTAIN, 502, "text_status_uncertain"),
     (
         codes::THREAD_FOLDING_UNAVAILABLE,
         409,
@@ -612,6 +639,64 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         "operation_failed",
     ),
     (codes::UNREQUESTED_STICKER_METADATA, 500, "operation_failed"),
+    (
+        codes::UNSAFE_MESSAGE_RAW_UNAVAILABLE,
+        409,
+        "unsafe_message_raw_unavailable",
+    ),
+    (
+        codes::UNSAFE_PROJECTION_CONFLICT,
+        409,
+        "unsafe_projection_conflict",
+    ),
+    (
+        codes::UNSAFE_PROJECTION_NOT_FOUND,
+        404,
+        "unsafe_projection_not_found",
+    ),
+    (
+        codes::UNSAFE_PROJECTION_SUPERSEDED,
+        409,
+        "unsafe_projection_superseded",
+    ),
+    (
+        codes::UNSAFE_PROTOCOL_DISABLED,
+        403,
+        "unsafe_protocol_disabled",
+    ),
+    (codes::UNSAFE_PUSH_EXPIRED, 410, "unsafe_push_expired"),
+    (codes::UNSAFE_PUSH_NOT_FOUND, 404, "unsafe_push_not_found"),
+    (
+        codes::UNSAFE_READ_SCOPE_REQUIRED,
+        403,
+        "unsafe_read_scope_required",
+    ),
+    (
+        codes::UNSAFE_RPC_ALREADY_SUBMITTED,
+        409,
+        "unsafe_rpc_already_submitted",
+    ),
+    (
+        codes::UNSAFE_RPC_ENVELOPE_REJECTED,
+        502,
+        "unsafe_rpc_envelope_rejected",
+    ),
+    (
+        codes::UNSAFE_RPC_REPLY_TOO_LARGE,
+        502,
+        "unsafe_rpc_reply_too_large",
+    ),
+    (
+        codes::UNSAFE_RPC_SCOPE_REQUIRED,
+        403,
+        "unsafe_rpc_scope_required",
+    ),
+    (codes::UNSAFE_RPC_UNCERTAIN, 502, "unsafe_rpc_uncertain"),
+    (
+        codes::UNSAFE_SAVE_SCOPE_REQUIRED,
+        403,
+        "unsafe_save_scope_required",
+    ),
     (
         codes::UNSUPPORTED_APPLICATION_MEDIA,
         409,
@@ -756,6 +841,7 @@ pub(super) const RECORDED: &[(ErrorCode, u16, &str)] = &[
         409,
         "unsupported_profile",
     ),
+    (codes::UNSUPPORTED_TRANSPORT, 400, "unsupported_transport"),
     (
         codes::UNSUPPORTED_VIDEO_CONTAINER,
         409,

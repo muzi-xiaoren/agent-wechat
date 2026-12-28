@@ -19,6 +19,7 @@ test("scenes name their viewports, setup, target and a way to know they are read
     for (const member of ["setup", "target", "ready"]) assert.equal(typeof scene[member], "function", `${scene.name}.${member}`);
     assert.ok(scene.mask === undefined || typeof scene.mask === "function", `${scene.name}.mask`);
     assert.ok(scene.actions === undefined || typeof scene.actions === "function", `${scene.name}.actions`);
+    assert.ok(scene.verify === undefined || typeof scene.verify === "function", `${scene.name}.verify`);
   }
 });
 

@@ -322,8 +322,13 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
         };
         self.trace.rx_pkts += 1;
         if let Some(hdr) = batch.header {
-            self.trace
-                .rsm_header(self.video_trace, opened, channel_stream_id, raw, &hdr);
+            self.trace.rsm_header(
+                self.video_trace,
+                opened.extension_byte(),
+                channel_stream_id,
+                raw,
+                &hdr,
+            );
         }
         if let Some(err) = batch.ingest_error {
             self.trace.drops += 1;
@@ -338,12 +343,13 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
         } else if batch.assembly_dropped && batch.frames.is_empty() {
             self.trace.drops += 1;
         }
-        for frame in batch.frames {
+        for item in batch.frames {
             if !self.host.current() {
                 return Ok(());
             }
-            self.trace.frame(self.video_trace, &frame);
-            if frame.is_keyframe {
+            self.trace
+                .frame(self.video_trace, &item.frame, item.wire_codec);
+            if item.frame.is_keyframe {
                 // A recovery IDR (self-contained or bare, with
                 // cached parameter sets prepended in media.rs)
                 // satisfied any pending keyframe request from
@@ -352,7 +358,7 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
                 // fresh local request after receive_video.
                 let _ = self.host.take_local_keyframe_request();
             }
-            self.host.receive_video(frame)?;
+            self.host.receive_video(item.frame)?;
         }
         if self.video_trace && self.trace.last.elapsed() >= Duration::from_secs(2) {
             eprintln!(
@@ -438,6 +444,8 @@ impl<H: DirectMediaHost> DirectLoop<'_, H> {
         // retransmitting it; the payloads are not interpreted.
         if let Ok(Some(data)) = rudp::parse_rudp_data(opened.payload()) {
             self.rx_trace.rudp_data(&data);
+            self.trace
+                .rudp_data(self.video_trace, &data, opened.payload());
             if let Some(acked) = self.rudp_acks.record(data.stream_id, data.pkt_num) {
                 // Official clients stamp RUDP packets with wall-clock
                 // milliseconds, as in relay check-in.

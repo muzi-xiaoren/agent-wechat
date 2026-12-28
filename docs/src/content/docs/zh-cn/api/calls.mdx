@@ -1,7 +1,7 @@
 ---
 title: 通过 WebSocket 控制通话
 description: 打开控制 Socket，先声明协议版本，然后用 JSON 命令发起、接听和结束通话。
-sourceHash: "3c2a8d11b0c0"
+sourceHash: "40b07a8e3205"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -41,10 +41,10 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 打开 Socket 后五秒内，声明你支持的版本：
 
 ```json
-{"type": "call.hello", "supportedProtocolVersions": [3, 4]}
+{"type": "call.hello", "supportedProtocolVersions": [3, 4, 5]}
 ```
 
-等待 `hello` 并检查 `protocolVersion`。Daemon 支持版本 3 和 4，并选择双方都支持的最高版本。版本 4 新增了 `call.clear_video`，并在 `media.attach` 上提供 `shared_clock` 选项；版本 3 客户端仍可继续工作。如果省略声明，Daemon 会将你视为版本 1，并以 `protocol.error` 拒绝你，然后以 WebSocket 代码 1002 关闭 Socket。CLI、SDK 和 OpenClaw 插件声明 `[3, 4]`，并且在与 v3 Daemon 通信时，不会发送仅限版本 4 的命令。
+等待 `hello` 并检查 `protocolVersion`。Daemon 支持版本 3、4 和 5，并选择双方都支持的最高版本。版本 4 新增了 `call.clear_video`，并在 `media.attach` 上提供 `shared_clock` 选项；版本 5 在外发视频音轨格式上新增了 `rotationDegrees`，发送方无需额外转码即可匹配传输方向；版本 3 和 4 客户端仍可继续工作。如果省略声明，Daemon 会将你视为版本 1，并以 `protocol.error` 拒绝你，然后以 WebSocket 代码 1002 关闭 Socket。CLI、SDK 和 OpenClaw 插件声明 `[3, 4, 5]`，并且在与较旧的 Daemon 通信时，不会发送更新的命令。
 
 ## 就绪状态 \{#readiness}
 
@@ -119,7 +119,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 
 ## 视频控制 \{#video-controls}
 
-- **清空排队中的视频。** 在协议版本 4 上，发送 `call.clear_video` 可丢弃排队中的外发视频，同时不关闭你的摄像头，例如用于打断合成视频回复。发送音轨会获得新的代际（`track.updated`），Daemon 也会请求编码器提供新的关键帧。
+- **清空排队中的视频。** 在协议版本 4 或更新版本上，发送 `call.clear_video` 可丢弃排队中的外发视频，同时不关闭你的摄像头，例如用于打断合成视频回复。发送音轨会获得新的代际（`track.updated`），Daemon 也会请求编码器提供新的关键帧。
 - **停止观看。** 当没人观看对方的视频时（例如你的通话窗口被隐藏），发送 `enabled` 为 `false` 的 `call.watch`；有人重新观看时，发送 `true`。添加 `trackId` 可只改变某一位参与人的视频；不带该字段时，命令会作用于所有接收视频音轨，包括之后新增的音轨。参见[停止观看](/api/call-media/#stop-watching)。
 
 ```json

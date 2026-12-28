@@ -19,15 +19,22 @@ use wechat_protocol::{
 use zeroize::Zeroizing;
 
 mod parameters;
-pub use parameters::{independent_video_parameters, independent_voice_parameters};
-
+pub use parameters::{
+    independent_video_parameters, independent_voice_parameters, DirectVideoTxOrientation,
+};
 mod av;
 use av::av;
+mod roster;
+#[cfg(test)]
+use roster::MemberDeviceType;
+use roster::{
+    answered_video_join_engine_capability, parse_roster_entries, preserve_known_device_types,
+    roster, Member,
+};
 mod conference;
 pub use conference::{
     ConferenceCreateTarget, ConferenceMember, ConferenceSession, ConferenceTarget,
 };
-
 /// A host RPC boundary for signaling. Implementations must authenticate transport
 /// replies, update accepted host cookies and perform exactly one submission.
 /// The default native implementation also enforces active per-CGI route policy.
@@ -39,14 +46,12 @@ pub trait PersonalTransport {
         request: &[u8],
     ) -> Result<Vec<u8>>;
 }
+pub use wechat_protocol::calls::host_transport::CallLiveSyncInterrupted;
 /// A local transport stopped before handing business request bytes to its
 /// submission layer. An already-recorded prepared intent is preserved. Only
 /// this proven pre-submission case may use this marker;
 /// timeouts, server replies and other ambiguous outcomes must use other errors.
 pub use wechat_protocol::NativeRequestNotSubmitted as CallRpcNotSubmitted;
-
-pub use wechat_protocol::calls::host_transport::CallLiveSyncInterrupted;
-
 /// The room/control exchange is understood, but its selected media profile is
 /// outside this implementation. This is distinct from an ambiguous RPC outcome;
 /// the owner can end the known call once using its current control phase.
@@ -65,9 +70,7 @@ mod termination;
 pub use incoming::{IncomingPhase, NativeIncomingSession};
 pub use termination::{LocalStopReason, RemoteTermination};
 pub use wechat_protocol::calls::personal::{CancelReason, RemoteExitReason};
-
 type AvSnapshot = BTreeMap<u16, (u32, Option<Vec<u8>>)>;
-
 /// Metadata and advertised voice support supplied by the embedding client.
 /// Request buffers are not returned codec/format/channel selections. This is
 /// independent client metadata, never a copied official profile/session.
@@ -135,12 +138,6 @@ pub enum SyncProgress {
     Terminal(RemoteTermination),
 }
 
-#[derive(Clone)]
-struct Member {
-    member: u16,
-    status: u32,
-    openid: Vec<u8>,
-}
 enum ControlOrigin {
     Outgoing { invite_id: u64 },
     Incoming,
@@ -189,6 +186,8 @@ pub struct NegotiatedMedia {
     pub video_dec_cap_mask: u32,
     /// The peer's video encoder codec mask (`Cap11` field 2); `0` when absent or a voice call.
     pub video_enc_mask: u32,
+    /// Server-returned direct-video rotation parameter (`Cap11` field 36).
+    pub video_rotate_param: Option<u32>,
 }
 
 /// One generic app session with at most one personal call. It is not Clone and
@@ -794,11 +793,12 @@ impl NativePersonalSession {
                         if sequence <= next.member_sequence {
                             continue;
                         }
-                        let members = parse_roster_entries(
+                        let mut members = parse_roster_entries(
                             repeated(&update, 4, 16)?,
                             &self.own_username,
                             &next.peer,
                         )?;
+                        preserve_known_device_types(&next.members, &mut members);
                         for (name, member) in &members {
                             if let Some(old) = next.original_members.get(name) {
                                 ensure!(
@@ -1032,13 +1032,10 @@ impl NativePersonalSession {
             udp_index,
         )?;
         active.media_taken = true;
-        let (video_dec_cap_mask, video_enc_mask) = if active.video_mode {
-            (
-                engine_video_dec_cap_mask(&active.engine),
-                engine_video_enc_mask(&active.engine),
-            )
+        let (video_dec_cap_mask, video_enc_mask, video_rotate_param) = if active.video_mode {
+            parameters::direct_video_cap_info(&active.engine)
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         Ok(NegotiatedMedia {
             relay,
@@ -1047,6 +1044,7 @@ impl NativePersonalSession {
             video_enabled: active.video_mode,
             video_dec_cap_mask,
             video_enc_mask,
+            video_rotate_param,
         })
     }
 
@@ -1405,80 +1403,6 @@ fn validate_advertised_addr(raw: &[u8]) -> Result<()> {
 fn matches_room_key(values: &[Field], n: u32, expected: u64) -> Result<bool> {
     let value = number(values, n, Some(0))?;
     Ok(value == 0 || value == expected)
-}
-fn roster(raw: &[u8], own: &str, peer: &str, own_member: u16) -> Result<BTreeMap<String, Member>> {
-    let values = fields(raw)?;
-    roster_entries(repeated(&values, 2, 16)?, own, peer, own_member)
-}
-fn roster_entries(
-    entries: Vec<&[u8]>,
-    own: &str,
-    peer: &str,
-    own_member: u16,
-) -> Result<BTreeMap<String, Member>> {
-    let members = parse_roster_entries(entries, own, peer)?;
-    ensure!(
-        members.len() == 2
-            && members
-                .get(own)
-                .is_some_and(|m| m.member == own_member && m.status == 1)
-            && members
-                .get(peer)
-                .is_some_and(|m| (1..=3).contains(&m.status)),
-        "Incomplete or unsupported personal roster"
-    );
-    Ok(members)
-}
-fn parse_roster_entries(
-    entries: Vec<&[u8]>,
-    own: &str,
-    peer: &str,
-) -> Result<BTreeMap<String, Member>> {
-    ensure!(entries.len() <= 2, "Unsupported direct roster size");
-    let mut members = BTreeMap::new();
-    let mut ids = BTreeSet::new();
-    for raw in entries {
-        let values = fields(raw)?;
-        only(&values, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
-        // Some direct-call answers carry an opaque length-delimited member extension.
-        p::optional_data(&values, 10)?;
-        for tag in [4, 5, 9] {
-            if let Some(Value::Varint(value)) = p::optional(&values, tag)? {
-                u32::try_from(*value)?;
-            } else {
-                ensure!(
-                    p::optional(&values, tag)?.is_none(),
-                    "Invalid member scalar wire type"
-                );
-            }
-        }
-        for tag in [6, 8] {
-            if let Some(value) = p::optional_data(&values, tag)? {
-                std::str::from_utf8(value)?;
-            }
-        }
-        let name = std::str::from_utf8(data(&values, 7)?)?;
-        ensure!(
-            (name == own || name == peer) && !members.contains_key(name),
-            "Unexpected personal roster identity"
-        );
-        let member = u16::try_from(number(&values, 2, None)?)?;
-        let status = u32::try_from(number(&values, 3, None)?)?;
-        let openid = data(&values, 1)?.to_vec();
-        ensure!(
-            !openid.is_empty() && ids.insert(member),
-            "Incomplete or duplicate personal member"
-        );
-        members.insert(
-            name.to_owned(),
-            Member {
-                member,
-                status,
-                openid,
-            },
-        );
-    }
-    Ok(members)
 }
 fn cap(raw: &[u8]) -> Result<(u32, Vec<u8>, Vec<u8>)> {
     let values = fields(raw)?;

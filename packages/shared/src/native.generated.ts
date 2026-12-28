@@ -480,7 +480,26 @@ nextCursor: string | null,
 /**
  * Storage usage, once WeChat has reported it since the daemon started. Null before that.
  */
-usage: FavoriteUsage | null, };
+usage: FavoriteUsage | null,
+/**
+ * Set on `search` responses: `true` when the scan exhausted stored favorites or
+ * filled the page with an exact `nextCursor`, `false` when it hit the per-page
+ * row scan budget so `nextCursor` continues scanning older rows. Omitted on
+ * unfiltered listings.
+ */
+scanComplete?: boolean,
+/**
+ * Set on `search` responses: count of stored favorites whose details are still
+ * pending from WeChat (`sync_status` 1 has no body yet; `sync_status` 2 awaits
+ * refreshed details while its previously stored body remains searchable). Omitted
+ * on unfiltered listings.
+ */
+pendingDetailsCount?: number,
+/**
+ * Set on `search` responses: whether Favorites has completed at least one sync
+ * pass (`fav_sync_key` exists in `favorite.db`). Omitted on unfiltered listings.
+ */
+synced?: boolean, };
 export type FavoriteLink = {
 /**
  * The page address. Null when the favorite carries none.
@@ -871,6 +890,136 @@ signature?: string,
  */
 patSuffix?: string, };
 export type OwnQrCodeStyle = "classic" | "colorful";
+export type TextStatusVisibility = { "kind": "everyone" } | { "kind": "only_me" } | { "kind": "visible_to",
+/**
+ * WeChat IDs allowed to see this status.
+ */
+users: Array<string>,
+/**
+ * Contact label IDs allowed to see this status, from `GET /contact-labels`.
+ */
+labelIds: Array<number>, } | { "kind": "hidden_from",
+/**
+ * WeChat IDs excluded from seeing this status.
+ */
+users: Array<string>,
+/**
+ * Contact label IDs excluded from seeing this status, from `GET /contact-labels`.
+ */
+labelIds: Array<number>, };
+export type SetOwnTextStatusInput = {
+/**
+ * Active icon ID from `GET /profile/status/icons`, such as `1011` or `userdefine`.
+ */
+iconId: string,
+/**
+ * Optional icon display label. Required when `iconId` is `userdefine`; when omitted
+ * for a standard catalog icon, the icon's official catalog label is used.
+ */
+iconLabel?: string,
+/**
+ * Status text, up to 2000 half-width units (ASCII counts as 1, non-ASCII as 2).
+ * May be omitted or empty for an icon-only status.
+ */
+text?: string,
+/**
+ * Who can see this status. Required on every publish so visibility is always explicit.
+ */
+visibility: TextStatusVisibility, };
+export type OwnTextStatus = {
+/**
+ * Server-assigned status ID.
+ */
+statusId: string,
+/**
+ * Icon ID from WeChat's icon catalog, such as `1011` or `userdefine`.
+ */
+iconId: string,
+/**
+ * Display label for the icon, such as `Coffee` or a custom `userdefine` title.
+ */
+iconLabel: string,
+/**
+ * Status text, or empty string for an icon-only status.
+ */
+text: string,
+/**
+ * Who can see this status, as stored by WeChat.
+ */
+visibility: TextStatusVisibility,
+/**
+ * When the status was created, as an RFC 3339 UTC timestamp.
+ */
+createdAt: string,
+/**
+ * When the status expires (24 hours after creation), as an RFC 3339 UTC timestamp.
+ */
+expiresAt: string, };
+export type OwnTextStatusView = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * Currently active status, or null when no status is active.
+ */
+status: OwnTextStatus | null, };
+export type OwnTextStatusClearResult = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * True when an active status was ended; false when no status was active.
+ */
+cleared: boolean,
+/**
+ * Status ID that was ended, or null when no status was active.
+ */
+clearedStatusId: string | null, };
+export type TextStatusIcon = {
+/**
+ * Icon ID to pass as `iconId` when setting a status.
+ */
+id: string,
+/**
+ * Localized display label returned by WeChat.
+ */
+label: string,
+/**
+ * Identifier of the category group this icon belongs to.
+ */
+groupId: string,
+/**
+ * Display name of the category group.
+ */
+groupName: string,
+/**
+ * True when this icon supports a caller-chosen custom label (`userdefine`).
+ */
+customLabelAllowed: boolean, };
+export type TextStatusIconGroup = {
+/**
+ * Category group identifier.
+ */
+id: string,
+/**
+ * Localized display name of the category group.
+ */
+name: string,
+/**
+ * Active icons in display order.
+ */
+icons: Array<TextStatusIcon>, };
+export type TextStatusIconCatalog = {
+/**
+ * ID of the account.
+ */
+accountId: string,
+/**
+ * Non-empty active icon groups in display order.
+ */
+groups: Array<TextStatusIconGroup>, };
 export type FavoriteNoteChangeOutcome = "applied" | "conflict_copy" | "refused" | "unconfirmed";
 export type FavoriteNoteChange = {
 /**
@@ -970,7 +1119,7 @@ profileError: string | null, };
 export type CallClientHello = { "type": "call.hello",
 /**
  * One to eight distinct positive version numbers. The daemon picks the
- * highest supported version (currently 3 or 4) and answers
+ * highest supported version (currently 3, 4 or 5) and answers
  * `protocol.error` when the list does not include one it speaks.
  */
 supportedProtocolVersions: Array<number>, };
@@ -1140,7 +1289,14 @@ maxFps: number,
 /**
  * Target bitrate in kbps when encoding or transcoding. Omitted for pass-through or JPEG.
  */
-bitrateKbps?: number, };
+bitrateKbps?: number,
+/**
+ * Preferred clockwise display rotation in degrees (`0` or `90`) for outgoing frames so
+ * compressed streams pass through without daemon re-encoding (call protocol v5+). Omitted on
+ * receive tracks and on protocol v3/v4, where outgoing H.265/H.264 defaults to `90` (90° CCW
+ * pixels) and JPEG defaults to `0`.
+ */
+rotationDegrees?: number, };
 export type CallTicketSocket = "control" | "media";
 export type CallTicketRequest = {
 /**
@@ -2190,6 +2346,44 @@ text: string,
  * When the entry was added, as an RFC 3339 time. Omitted when absent.
  */
 createdAt?: string, };
+export type OfficialAccountArticleItem = {
+/**
+ * Zero-based position of this article within the push (`0` is the cover article).
+ */
+index: number,
+/**
+ * Article title. May be empty when the push only carries a link or digest.
+ */
+title: string,
+/**
+ * Short summary text carried on the item. Omitted when absent or identical to `title`.
+ */
+digest?: string,
+/**
+ * Validated `http` or `https` address of the article. Omitted when absent.
+ */
+url?: string,
+/**
+ * Validated `http` or `https` cover image address. Omitted when absent.
+ */
+coverUrl?: string,
+/**
+ * Publication timestamp as RFC 3339 when supplied in `<pub_time>`.
+ */
+publishedAt?: string,
+/**
+ * True when `url` points at `mp.weixin.qq.com` and can be read via `GET /messages/{id}/article?item=<index>`.
+ */
+articleReadable: boolean, };
+export type TemplateNotificationField = {
+/**
+ * Field label (may be empty for standalone value rows).
+ */
+label: string,
+/**
+ * Field value.
+ */
+value: string, };
 export type MessageSummary = { "kind": "contact_card",
 /**
  * Category of the shared contact card.
@@ -2405,7 +2599,90 @@ template: string,
 /**
  * The patted member's pat suffix, when the server supplies one.
  */
-suffix?: string, };
+suffix?: string, } | { "kind": "official_account_articles",
+/**
+ * Display name of the Official Account that sent the push, when carried in the message.
+ */
+accountName?: string,
+/**
+ * Username of the Official Account that sent the push, when carried in the message.
+ */
+accountId?: string,
+/**
+ * Total article count when `items` is truncated for thread previews.
+ */
+totalCount?: number,
+/**
+ * Articles in this push in order (`0` is the cover article; `1..N-1` are secondary items).
+ */
+items: Array<OfficialAccountArticleItem>, } | { "kind": "template_notification",
+/**
+ * Card title when present.
+ */
+title?: string,
+/**
+ * Secondary description when present and distinct from `title`.
+ */
+subtitle?: string,
+/**
+ * Publishing account display name when present.
+ */
+accountName?: string,
+/**
+ * Ordered key/value detail rows carried on the template card.
+ */
+fields?: Array<TemplateNotificationField>,
+/**
+ * Destination `http` or `https` URL when carried on the card.
+ */
+url?: string, };
+export type MiniProgramCard = {
+/**
+ * Mini Program AppID from `<weappinfo><appid>`. Omitted when absent or invalid.
+ */
+appId?: string,
+/**
+ * Mini Program username (`gh_…@app`) from `<weappinfo><username>`. Omitted when
+ * absent or invalid.
+ */
+appUsername?: string,
+/**
+ * Mini Program page path including its query string as stored in
+ * `<weappinfo><pagepath>`. Omitted when absent, invalid, or over 8,192 bytes.
+ */
+pagePath?: string,
+/**
+ * Whether the card carries a share token (`<shareId>` or `<sharekey>`). The raw token
+ * is never returned.
+ */
+hasShareToken: boolean, };
+export type DueMessageReminder = {
+/**
+ * ID of the chat the reminded message belongs to.
+ */
+threadId: string,
+/**
+ * WeChat's server ID for the reminded message, as a decimal string.
+ */
+serverId: string,
+/**
+ * Local message ID of the reminded message when a single matching message is saved in
+ * `threadId`. Omitted when the message is not saved locally or cannot be matched uniquely.
+ */
+messageId?: string,
+/**
+ * Display name of the chat carried on the reminder card, when present.
+ */
+threadName?: string,
+/**
+ * Reminder text carried on the card for the reminded message, when present.
+ */
+text?: string,
+/**
+ * Reminder display time carried on the card as formatted by WeChat (for example
+ * `YYYY-MM-DD HH:MM`), when present. Not an RFC 3339 timestamp.
+ */
+scheduledTime?: string, };
 export type NativeRecallInfo = {
 /**
  * When the daemon first saw the recall, as an RFC 3339 time.
@@ -2488,6 +2765,17 @@ location?: LocationCard,
  */
 summary?: MessageSummary,
 /**
+ * Read-only Mini Program card (`49/33` and `49/36`) page link metadata. Populated only on
+ * single-message reads (`GET /v1/accounts/{account}/messages/{id}`), omitted on lists,
+ * search, exports, events, quoted/combined cards, and other messages.
+ */
+miniProgram?: MiniProgramCard,
+/**
+ * Target chat and message for a due message reminder delivered on the reminders or service
+ * notifications chat. Omitted for other messages and when recalled.
+ */
+reminder?: DueMessageReminder,
+/**
  * The forwarded messages, when this is a Combine and Forward chat history (`49/19`, or a
  * `49/40` stub that carries one). Omitted for other messages and when the history cannot be
  * read; `body` then shows its title or an unavailable marker.
@@ -2503,6 +2791,11 @@ transcript?: MessageTranscript,
  * `POST /v1/accounts/{account}/messages/{id}/translation`. Omitted when there is none.
  */
 translation?: MessageTranslation,
+/**
+ * The result of WeChat's safety check of the message, such as a shared link that WeChat wants
+ * shown folded. It can arrive after the message. Omitted when WeChat sent none.
+ */
+security?: MessageSecurityCheck,
 /**
  * Recall details. Present only when the message was recalled, in which case `body` is
  * `[Message recalled]`.
@@ -3388,7 +3681,14 @@ sourceGeneration: string,
  * Event cursor that was current when the list was first read. Resume the event stream from it
  * to catch changes made after the read.
  */
-asOfEventCursor?: string, };
+asOfEventCursor?: string,
+/**
+ * For streaming message search, `true` when all older matching history has been scanned and
+ * `false` when older history remains (pass `nextCursor` with the same query to scan older
+ * messages, even if this page returned fewer than `limit` items after reaching the scan
+ * budget). Omitted on non-streaming list routes.
+ */
+scanComplete?: boolean, };
 export type NativeOperation = {
 /**
  * Operation ID.
@@ -3453,6 +3753,11 @@ serverId: string | null,
  * Why the send failed or needs review. Null otherwise.
  */
 errorCode: string | null,
+/**
+ * WeChat's own result code when it refused the send (`service_rejected`), such as -24.
+ * Omitted otherwise.
+ */
+serviceCode?: number,
 /**
  * ID of the saved message that represents this send, once it appears in the profile. Omitted
  * until then.
@@ -3584,7 +3889,7 @@ skippedControls: Array<SkippedControlCount>,
  * Number of retired idempotency key and operation ID digests kept to prevent replay.
  */
 retiredKeys: number, };
-export type TokenScope = "read" | "media" | "send" | "read-state" | "login" | "calls" | "admin";
+export type TokenScope = "read" | "media" | "send" | "read-state" | "login" | "calls" | "admin" | "unsafe-rpc" | "unsafe-read" | "unsafe-save";
 export type NativeTokenKind = "owner" | "scoped";
 export type NativeAuthContext = {
 /**
@@ -3608,7 +3913,8 @@ tokenName?: string,
  */
 accounts: Array<string>,
 /**
- * Permission scopes granted to this token (all scopes for the owner token).
+ * Permission scopes granted to this token (all standard scopes for the owner token,
+ * excluding opt-in `unsafe-*` scopes).
  */
 scopes: Array<TokenScope>,
 /**
@@ -3625,7 +3931,10 @@ name: string,
  */
 accounts: Array<string>,
 /**
- * Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls` or `admin`.
+ * Scopes the token grants: `read`, `media`, `send`, `read-state`, `login`, `calls`, `admin`,
+ * or the opt-in unsafe scopes `unsafe-rpc`, `unsafe-read` and `unsafe-save`. Only the owner
+ * token may mint tokens (including unsafe scopes), so refusing the owner token on `/unsafe/*`
+ * is an accident guard rather than a security boundary against a holder of the owner token.
  */
 scopes: Array<TokenScope>,
 /**
@@ -3707,14 +4016,21 @@ before?: string,
 limit?: number,
 /**
  * Read this page from WeChat again even when its posts are stored. The
- * first page is always read from WeChat.
+ * first page is always read from WeChat. Cannot be combined with `search`.
  */
 refresh?: boolean,
 /**
  * List only the posts `author` pinned to the top of their album, newest
- * first. The first page is read from WeChat. Needs `author`.
+ * first. The first page is read from WeChat. Needs `author` and cannot be
+ * combined with `search`.
  */
-pinned?: boolean, };
+pinned?: boolean,
+/**
+ * Search saved Moments locally in `sns.db` without contacting WeChat (up
+ * to 256 bytes; whitespace-separated terms must all match). Cannot be
+ * combined with `refresh` or `pinned`. The name `query` is accepted too.
+ */
+search?: string, };
 export type MomentQuery = {
 /**
  * Read the post from WeChat again even when it is stored.
@@ -4781,6 +5097,26 @@ export type MessageTranslationRemoval = {
  * ID of the message.
  */
 messageId: string, };
+export type MessageSecurityCheck = {
+/**
+ * WeChat's `fold-reduce` value. It is 1 for a shared link that WeChat wants shown folded.
+ * Omitted when WeChat sent none.
+ */
+foldReduce?: number,
+/**
+ * WeChat's `block-range` value. Omitted when WeChat sent none.
+ */
+blockRange?: number,
+/**
+ * WeChat's `risk-file-flag` value, set for a file WeChat flags as risky. Only 0 has been seen
+ * live; omitted when WeChat sent none.
+ */
+riskFileFlag?: number,
+/**
+ * Page with WeChat's warning about the message. Only empty values have been seen live;
+ * omitted when empty or absent.
+ */
+riskWarningUrl?: string, };
 export type TranscriptStatus = "done" | "failed";
 export type MessageTranscript = {
 /**
@@ -5335,8 +5671,8 @@ state: string,
  */
 phase: string,
 /**
- * How many times the job has been started. A failed job can be retried only while this is
- * below 3.
+ * How many times the job has been started, not counting a batch's automatic retries. A failed
+ * job can be retried only while this is below 3.
  */
 attempts: number,
 /**
@@ -5377,7 +5713,8 @@ completedBytes: number,
 totalBytes: number | null,
 /**
  * Details of the outcome. Its fields depend on the job, and it is null until there is
- * something to report. A `send_batch` job reports a `MediaBatchResult`.
+ * something to report. When WeChat refused a media or sticker send, `result.serviceCode`
+ * holds WeChat's own result code. A `send_batch` job reports a `MediaBatchResult`.
  */
 result: unknown,
 /**
@@ -5413,6 +5750,62 @@ sha256: string,
  * When the upload was stored, as an RFC 3339 time.
  */
 createdAt: string, };
+export type UnsafeRpcTransport = "short" | "long";
+export type UnsafeRpcBaseRequestMode = "caller" | "prepend_field_1";
+export type UnsafeRpcRequest = {
+/**
+ * Transport to use (`short` only; `long` returns `400 unsupported_transport`).
+ */
+transport?: UnsafeRpcTransport,
+/**
+ * Non-zero WeChat command number for the authenticated short-link envelope.
+ */
+cgi: number,
+/**
+ * Short-link path starting with `/` (ASCII printable, no query, fragment or `..`, max 256 bytes).
+ */
+path: string,
+/**
+ * Standard base64-encoded request payload bytes (max 512 KiB decoded). Never logged or stored.
+ */
+bodyBase64: string,
+/**
+ * Whether the caller provides protobuf field 1 (`caller`) or asks the daemon to prepend `BaseRequest` (`prepend_field_1`).
+ */
+baseRequest?: UnsafeRpcBaseRequestMode,
+/**
+ * Scene number placed inside the prepended `BaseRequest` when `baseRequest` is `prepend_field_1`. Defaults to `0`.
+ */
+baseRequestScene?: number,
+/**
+ * Per-request transport timeout in seconds (`1..=60`, default `30`).
+ */
+timeoutSeconds?: number, };
+export type UnsafeRpcResponse = {
+/**
+ * Transport that carried the exchange.
+ */
+transport: UnsafeRpcTransport,
+/**
+ * Command number echoed from the request.
+ */
+cgi: number,
+/**
+ * Short-link path echoed from the request.
+ */
+path: string,
+/**
+ * Standard base64-encoded decrypted reply payload bytes (max 4 MiB decoded). Never logged or stored.
+ */
+replyBase64: string,
+/**
+ * Byte length of the decoded reply payload.
+ */
+replyBytes: number,
+/**
+ * True when the verified outer envelope carried a non-empty updated session cookie that was saved.
+ */
+cookieUpdated: boolean, };
 export type MomentPostRequest = {
 /**
  * What the post holds.
@@ -6128,7 +6521,29 @@ next: string | null,
  * The server's footer text for an album that ends on this page, such as
  * a limit on what the author shows; null otherwise.
  */
-notice: string | null, };
+notice: string | null,
+/**
+ * Set on `search` responses: `true` when the scan exhausted stored posts or
+ * filled the page with an exact `next` cursor, `false` when it hit the per-page
+ * row scan budget so `next` continues scanning older stored posts. Omitted on
+ * unfiltered listings.
+ */
+scanComplete?: boolean,
+/**
+ * Set on `search` responses: count of stored listed posts in `sns.db`
+ * within the requested scope (posts listed in `SnsMainTimeLineBreakFlag`
+ * or `SnsUserTimeLineBreakFlagV2`, not posts fetched only by ID; includes
+ * any deleted post whose album row awaits refresh). Omitted on unfiltered
+ * listings.
+ */
+savedCount?: number,
+/**
+ * Set on `search` responses: `true` when local Moments storage may be
+ * incomplete — always `true` when `author` is omitted; with `author`,
+ * `true` when `sns.db` is missing, has break-flag gaps, or has not reached
+ * the end of that album. Omitted on unfiltered listings.
+ */
+partial?: boolean, };
 export type MomentNotice = {
 /**
  * Notice ID: the row's own ID in the profile, written in decimal. It
@@ -6376,6 +6791,11 @@ createdAt: string,
  * When the operation last changed, as an RFC 3339 time.
  */
 updatedAt: string, };
+export type MessageArticleQuery = {
+/**
+ * Zero-based index of the article to read in a multi-article Official Account push (default 0, the cover article).
+ */
+item?: number, };
 export type ArticleUnavailableReason = "authorization_invalid" | "destination_not_allowed" | "timeout" | "response_too_large" | "fetch_failed" | "redirect_not_allowed" | "too_many_redirects" | "http_status" | "body_missing" | "body_empty";
 export type ArticleMediaKind = "image" | "video" | "audio";
 export type ArticleMediaSourceKind = "direct" | "player" | "reference";
@@ -6549,9 +6969,377 @@ release?: MiniProgramRelease,
  * Addresses the program may connect to.
  */
 domains: MiniProgramDomains, };
+export type OfficialAccountKind = "subscription" | "service" | "other";
+export type OfficialAccountMenuItemKind = "group" | "click" | "view" | "mini_program" | "other";
+export type OfficialAccountSubMenuItem = {
+/**
+ * Server-assigned menu button identifier, when present.
+ */
+id?: string,
+/**
+ * Display label shown on the button.
+ */
+name: string,
+/**
+ * Interaction kind of this button.
+ */
+kind: OfficialAccountMenuItemKind,
+/**
+ * Click key submitted for `click` buttons. Omitted for other kinds.
+ */
+key?: string,
+/**
+ * Target URL for `view` buttons when valid `http` or `https`. Omitted otherwise.
+ */
+url?: string, };
+export type OfficialAccountMenuItem = {
+/**
+ * Server-assigned menu button identifier, when present.
+ */
+id?: string,
+/**
+ * Display label shown on the button.
+ */
+name: string,
+/**
+ * Interaction kind of this button.
+ */
+kind: OfficialAccountMenuItemKind,
+/**
+ * Click key submitted for `click` buttons. Omitted for other kinds.
+ */
+key?: string,
+/**
+ * Target URL for `view` buttons when valid `http` or `https`. Omitted otherwise.
+ */
+url?: string,
+/**
+ * Child menu buttons when `kind` is `group`. Omitted when empty.
+ */
+subItems?: Array<OfficialAccountSubMenuItem>, };
+export type OfficialAccount = {
+/**
+ * WeChat username of the Official Account (for example `gh_…` or a verified system ID).
+ */
+id: string,
+/**
+ * Display name shown in lists (local remark, nickname, alias, or ID).
+ */
+displayName: string,
+/**
+ * Account nickname when present.
+ */
+nickname?: string,
+/**
+ * Public WeChat alias (ID handle) when present.
+ */
+alias?: string,
+/**
+ * Whether this is a Subscription Account, Service Account, or other type.
+ */
+kind: OfficialAccountKind,
+/**
+ * True when the signed-in account currently follows this Official Account (`flag & 1`).
+ */
+followed: boolean,
+/**
+ * True when WeChat's Official Account verification bit is set (`verify_flag & 8`).
+ */
+verified: boolean,
+/**
+ * Verification authority or organization description when available.
+ */
+verifyInfo?: string,
+/**
+ * Account introduction / signature when available.
+ */
+signature?: string,
+/**
+ * True when the account is starred (`flag & 0x40`).
+ */
+starred: boolean,
+/**
+ * True when notifications from this account are muted (`flag & 0x200`).
+ */
+muted: boolean,
+/**
+ * True when this account's chat is pinned (`flag & 0x800`).
+ */
+pinned: boolean,
+/**
+ * True when the account advertises custom menu buttons in stored metadata.
+ */
+hasMenu: boolean,
+/**
+ * Total count of custom menu buttons (including nested child buttons).
+ */
+menuItemCount: number,
+/**
+ * True when an avatar can be fetched through the contact avatar route.
+ */
+avatarAvailable: boolean,
+/**
+ * Last attribute sync version stored in `biz_info.sync_version`, when present.
+ */
+syncVersion?: string, };
+export type OfficialAccountList = {
+/**
+ * Followed Official Accounts on this page.
+ */
+items: Array<OfficialAccount>,
+/**
+ * Opaque continuation token for the next page, when more accounts match.
+ */
+nextCursor?: string,
+/**
+ * Total number of followed Official Accounts matching the filter.
+ */
+total: number, };
+export type OfficialAccountsQuery = {
+/**
+ * Optional local text filter matched case-insensitively (with full-width
+ * folding and Chinese pinyin matching) against name, remark, alias, ID,
+ * signature and verification text. Also accepts `search` and `query` as
+ * aliases.
+ */
+q?: string,
+/**
+ * Filter by Official Account kind (`subscription`, `service`, `other`).
+ */
+kind?: OfficialAccountKind,
+/**
+ * Filter by starred state when provided.
+ */
+starred?: boolean,
+/**
+ * Maximum number of accounts to return (1 to 200; default 50).
+ */
+limit?: number,
+/**
+ * Opaque pagination cursor from an earlier page's `nextCursor`.
+ */
+cursor?: string, };
+export type OfficialAccountFeedItem = {
+/**
+ * Message ID to pass to `GET /messages/{id}/article?item=<N>` to read an article.
+ */
+messageId: string,
+/**
+ * Username of the Official Account that sent this push.
+ */
+accountId: string,
+/**
+ * Display name of the Official Account.
+ */
+accountName: string,
+/**
+ * Category of the Official Account (`subscription`, `service`, `other`).
+ */
+accountKind: OfficialAccountKind,
+/**
+ * When the push message was created, as an RFC 3339 timestamp.
+ */
+createdAt?: string,
+/**
+ * Articles contained in this push in order (`0` is the cover article; `1..N-1` are secondary articles).
+ */
+articles: Array<OfficialAccountArticleItem>, };
+export type OfficialAccountFeed = {
+/**
+ * Article pushes on this page, newest first.
+ */
+items: Array<OfficialAccountFeedItem>,
+/**
+ * Opaque continuation token for the next page, when older pushes exist.
+ */
+nextCursor?: string,
+/**
+ * Populated when `search` is set: `true` if every saved push was scanned or
+ * the page filled cleanly, `false` if the per-request scan limit was reached
+ * before filling `limit` so `nextCursor` continues scanning older pushes.
+ * Omitted when `search` is absent.
+ */
+scanComplete?: boolean, };
+export type OfficialAccountFeedQuery = {
+/**
+ * Restrict the feed to one Official Account username. Omit for all followed Official Accounts.
+ */
+accountId?: string,
+/**
+ * Optional local text filter matched case-insensitively (with full-width
+ * folding and publisher pinyin matching) against saved article titles,
+ * digests, URLs and publisher metadata. Whitespace-separated terms use AND
+ * semantics. Also accepts `q` and `query` as aliases.
+ */
+search?: string,
+/**
+ * Maximum number of pushes to return (1 to 200; default 50).
+ */
+limit?: number,
+/**
+ * Opaque pagination cursor from an earlier page's `nextCursor`.
+ */
+cursor?: string, };
+export type OfficialAccountSearchRequest = {
+/**
+ * Exact public WeChat ID / alias of the Official Account to look up.
+ */
+query: string, };
+export type OfficialAccountSearchResult = {
+/**
+ * Submitted discovery query.
+ */
+query: string,
+/**
+ * Display name returned by WeChat (nickname, alias, or query).
+ */
+displayName: string,
+/**
+ * Account nickname when returned.
+ */
+nickname?: string,
+/**
+ * Public WeChat alias when returned.
+ */
+alias?: string,
+/**
+ * Category of the Official Account (`subscription`, `service`, `other`).
+ */
+kind: OfficialAccountKind,
+/**
+ * True when WeChat's Official Account verification bit is set (`verify_flag & 8`).
+ */
+verified: boolean,
+/**
+ * Verification authority or organization description when returned.
+ */
+verifyInfo?: string,
+/**
+ * Account introduction / signature when returned.
+ */
+signature?: string,
+/**
+ * True when the account advertises custom menu buttons.
+ */
+hasMenu: boolean,
+/**
+ * Total count of advertised custom menu buttons.
+ */
+menuItemCount: number,
+/**
+ * True when this Official Account already matches a followed account in the profile.
+ */
+followed: boolean,
+/**
+ * Existing local Official Account username (`gh_…`) when `followed` is true.
+ */
+existingAccountId?: string,
+/**
+ * Account- and session-bound opaque token to pass to `POST /official-accounts` to follow.
+ * Omitted if WeChat did not issue a follow ticket.
+ */
+targetRef?: string,
+/**
+ * Unix timestamp in seconds when `targetRef` expires.
+ */
+expiresAt: number, };
+export type FollowOfficialAccountRequest = {
+/**
+ * Direct Official Account username (for example `gh_…`). Mutually exclusive with `targetRef`.
+ */
+id?: string,
+/**
+ * Opaque `targetRef` returned by `POST /official-accounts/search`. Mutually exclusive with `id`.
+ */
+targetRef?: string, };
+export type OfficialAccountStarRequest = {
+/**
+ * True to star the Official Account; false to remove the star.
+ */
+starred: boolean, };
+export type OfficialAccountMenu = {
+/**
+ * WeChat username of the Official Account.
+ */
+accountId: string,
+/**
+ * Display name of the Official Account.
+ */
+displayName: string,
+/**
+ * True when the saved metadata advertises at least one custom menu button.
+ */
+hasMenu: boolean,
+/**
+ * Top-level custom menu buttons (and their nested child items).
+ */
+buttons: Array<OfficialAccountMenuItem>,
+/**
+ * Last attribute sync version stored in `biz_info.sync_version`, when present.
+ */
+syncVersion?: string, };
+export type OfficialAccountMenuClickRequest = {
+/**
+ * Server-assigned button identifier from `GET /official-accounts/{id}/menu`.
+ */
+buttonId: number,
+/**
+ * Event key of the `click` button from `GET /official-accounts/{id}/menu`.
+ */
+key: string, };
+export type OfficialAccountNoticeTemplate = {
+/**
+ * Server-assigned template identifier.
+ */
+templateId: string,
+/**
+ * Human-readable template title.
+ */
+title: string,
+/**
+ * Raw setting status code reported by WeChat.
+ */
+settingStatus: number,
+/**
+ * True when notifications for this template are enabled.
+ */
+isOpen: boolean,
+/**
+ * True when this template is banned.
+ */
+isBan: boolean, };
+export type OfficialAccountNotices = {
+/**
+ * WeChat username of the Official Account.
+ */
+accountId: string,
+/**
+ * Master subscribe-message open state reported by WeChat (`field 11 != 0`).
+ */
+isOpen: boolean,
+/**
+ * Localized wording returned by WeChat, when present.
+ */
+wording?: string,
+/**
+ * Official Account display name returned by WeChat, when present.
+ */
+accountName?: string,
+/**
+ * Official Account icon URL returned by WeChat, when present.
+ */
+accountIconUrl?: string,
+/**
+ * Raw notify switch status code reported by WeChat, when present.
+ */
+notifySwitchStatus?: number,
+/**
+ * Authorized subscribe-message templates for this account.
+ */
+items: Array<OfficialAccountNoticeTemplate>, };
 export type EventKind = "message.committed" | "message.updated" | "message.recalled" | "thread.updated" | "thread.read-state" | "group.updated" | "contact.updated" | "friend_request.updated" | "contacts.labels.updated" | "account.updated" | "account.connection" | "account.settings_updated" | "operation.updated" | "send.updated" | "job.updated" | "media.ready" | "favorites.sync" | "sticker-collections.changed" | "metadata.changed" | "moment_notice.committed" | "moment_notice.removed" | "moment_notice.read" | "moment_feed.updated" | "moment_feed.read" | "moment.published" | "account.push" | "projection.blocked" | "group.refresh_blocked";
 export type MessageDirection = "incoming" | "outgoing";
-export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded";
+export type MessageChange = "file_upload_completed" | "file_upload_removed" | "payment_status_changed" | "voice_note_finished" | "chat_history_expanded" | "security_checked";
 export type ContactChangeSource = "remote_sync" | "openim";
 export type ThreadReadEffect = {
 /**
@@ -6969,7 +7757,7 @@ accountId: string,
  */
 assetId: string | null,
 /**
- * How many times the job has been started.
+ * How many times the job has been started, not counting a batch's automatic retries.
  */
 attempts: number,
 /**

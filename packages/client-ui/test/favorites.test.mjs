@@ -9,6 +9,7 @@ import {
   NOTE_MAX_CHARS,
   TAG_MAX_CHARS,
   TEXT_MAX_BYTES,
+  apiStarredForFilter,
   apiTypeForFilter,
   favoriteCopyText,
   favoriteDisplaySubtitle,
@@ -18,7 +19,6 @@ import {
   isNoteHtmlDataItem,
   isPlainTextNote,
   matchesFavoriteFilter,
-  matchesLocalSearch,
   noteBodyText,
   noteVisibleAttachments,
   parseFavoriteRouteId,
@@ -39,19 +39,27 @@ test("parseFavoriteRouteId accepts positive 32-bit decimal IDs and rejects inval
   assert.equal(parseFavoriteRouteId(null), null);
 });
 
-test("filter helpers map server types and group media items client-side", () => {
+test("filter helpers map server types, starred filter, and group media items client-side", () => {
   assert.equal(apiTypeForFilter("all"), undefined);
+  assert.equal(apiTypeForFilter("starred"), undefined);
   assert.equal(apiTypeForFilter("media"), undefined);
   assert.equal(apiTypeForFilter("note"), "note");
   assert.equal(apiTypeForFilter("chat_history"), "chat_history");
 
-  assert.equal(matchesFavoriteFilter({ type: "image" }, "media"), true);
-  assert.equal(matchesFavoriteFilter({ type: "video" }, "media"), true);
-  assert.equal(matchesFavoriteFilter({ type: "sight" }, "media"), true);
-  assert.equal(matchesFavoriteFilter({ type: "file" }, "media"), false);
-  assert.equal(matchesFavoriteFilter({ type: "note" }, "all"), true);
-  assert.equal(matchesFavoriteFilter({ type: "link" }, "link"), true);
-  assert.equal(matchesFavoriteFilter({ type: "note" }, "link"), false);
+  assert.equal(apiStarredForFilter("all"), undefined);
+  assert.equal(apiStarredForFilter("starred"), true);
+  assert.equal(apiStarredForFilter("note"), undefined);
+
+  assert.equal(matchesFavoriteFilter({ type: "image", starred: false }, "media"), true);
+  assert.equal(matchesFavoriteFilter({ type: "video", starred: null }, "media"), true);
+  assert.equal(matchesFavoriteFilter({ type: "sight", starred: true }, "media"), true);
+  assert.equal(matchesFavoriteFilter({ type: "file", starred: false }, "media"), false);
+  assert.equal(matchesFavoriteFilter({ type: "note", starred: null }, "all"), true);
+  assert.equal(matchesFavoriteFilter({ type: "link", starred: false }, "link"), true);
+  assert.equal(matchesFavoriteFilter({ type: "note", starred: true }, "link"), false);
+  assert.equal(matchesFavoriteFilter({ type: "note", starred: true }, "starred"), true);
+  assert.equal(matchesFavoriteFilter({ type: "note", starred: false }, "starred"), false);
+  assert.equal(matchesFavoriteFilter({ type: "note", starred: null }, "starred"), false);
 });
 
 test("note and text validators enforce WeChat character, line and UTF-8 byte limits", () => {
@@ -120,7 +128,7 @@ test("note helpers distinguish plain-text notes with .htm wrappers from mixed-me
   assert.deepEqual(noteVisibleAttachments(mixedNote), [photo]);
 });
 
-test("local search, quota formatting, chat history grouping and copy text behave predictably", () => {
+test("quota formatting, chat history grouping and copy text behave predictably", () => {
   assert.equal(formatQuotaBytes(0), "0 B");
   assert.equal(formatQuotaBytes(128 * 1024 * 1024), "128 MB");
   assert.equal(formatQuotaBytes(2 * 1024 * 1024 * 1024), "2 GB");
@@ -152,9 +160,6 @@ test("local search, quota formatting, chat history grouping and copy text behave
     dataItems: [],
     chatHistory: null,
   };
-  assert.equal(matchesLocalSearch(linkFav, "design", linkFav), true);
-  assert.equal(matchesLocalSearch(linkFav, "example.invalid", linkFav), true);
-  assert.equal(matchesLocalSearch(linkFav, "unrelated", linkFav), false);
   assert.match(favoriteCopyText(linkFav), /https:\/\/example\.invalid\/quiet/);
 });
 
@@ -248,13 +253,19 @@ test("fetchFavoritePages reloads multiple loaded pages on silent refresh and sto
   const calls = [];
   const client = {
     async favorites(_account, query) {
-      calls.push(query.cursor);
+      calls.push(query);
       return pages.get(query.cursor);
     },
   };
 
-  const twoPages = await fetchFavoritePages(client, "acc", { pages: 2, limit: 2 });
-  assert.deepEqual(calls, [undefined, "c2"]);
+  const twoPages = await fetchFavoritePages(client, "acc", { starred: true, pages: 2, limit: 2 });
+  assert.deepEqual(
+    calls.map((c) => [c.starred, c.cursor]),
+    [
+      [true, undefined],
+      [true, "c2"],
+    ],
+  );
   assert.deepEqual(
     twoPages.items.map((item) => item.id),
     [1, 2, 3],

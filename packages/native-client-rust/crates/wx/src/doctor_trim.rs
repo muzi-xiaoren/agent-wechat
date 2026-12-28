@@ -16,6 +16,14 @@ use wechat_store::{AccountTrimReport, Store};
 const WARN_TRIM_RECLAIM_BYTES: i64 = 16 * 1024 * 1024;
 const WARN_TRIM_REMOVED_ROWS: i64 = 1_000;
 const HUMAN_RUNTIME_FAMILY_LIMIT: usize = 20;
+const MEDIA_DIRECTORY_REPLACE_ACTION: &str = concat!(
+    "copy any existing .bin files from agent/media into a new normal folder owned by ",
+    "your user before replacing it"
+);
+const MEDIA_DIRECTORY_REPLACE_HINT: &str = concat!(
+    "Copy any existing .bin files from agent/media into a new normal folder owned by ",
+    "your user before replacing it, then run `wx daemon doctor --fix` while stopped."
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +40,82 @@ pub(crate) struct AccountTrimEntry {
     pub(crate) report: AccountTrimReport,
 }
 
+/// Preserve the server config file path when discovery's best-effort config
+/// resolution fails or is skipped, so [`resolve_other_folder_config`] detects
+/// malformed or missing explicit config files and refuses to trim.
+pub(crate) fn fallback_config_if_present(
+    resolved: Option<&ServerConfig>,
+    explicit: Option<PathBuf>,
+    env: &config::Environment,
+) -> Option<PathBuf> {
+    if let Some(cfg) = resolved.filter(|c| c.config_present) {
+        return Some(cfg.config_file.clone());
+    }
+    explicit.or_else(|| config::default_config_file(env).filter(|p| p.exists()))
+}
+
+/// Resolve the default folder's server config, preferring a matching systemd
+/// unit's explicit config so `doctor --all --fix` honors its settings or refuses
+/// trimming when that config is malformed or missing.
+pub(crate) fn default_folder_config(
+    unit_cfg: Option<PathBuf>,
+    base_env: &config::Environment,
+    cwd: &Path,
+) -> (Option<ServerConfig>, Option<PathBuf>) {
+    let resolved = config::resolve(
+        &config::Overrides {
+            server_config: unit_cfg.clone(),
+            ..Default::default()
+        },
+        base_env,
+        cwd,
+    )
+    .ok();
+    let cfg_path = fallback_config_if_present(resolved.as_ref(), unit_cfg, base_env);
+    (resolved, cfg_path)
+}
+
+/// Resolve another discovered folder's own server config so `doctor --all [--fix]`
+/// respects its `allowUnsafeProtocol` and `storageKeyFile` settings, and refuses
+/// offline trimming if its config file exists (or is named by a service) but fails
+/// to parse.
+pub(super) fn resolve_other_folder_config(
+    item: &DiscoveredDaemon,
+    item_dir: &Path,
+    env: &config::Environment,
+    cwd: &Path,
+) -> (ServerConfig, Option<String>) {
+    let fallback = |present: bool| {
+        ServerConfig::fallback(
+            item.server_config
+                .clone()
+                .unwrap_or_else(|| item_dir.join("server.toml")),
+            present,
+            item_dir.to_path_buf(),
+            item.token_file
+                .clone()
+                .unwrap_or_else(|| item_dir.join("api-token")),
+            false,
+            item.listen
+                .unwrap_or_else(|| "127.0.0.1:6174".parse().unwrap()),
+        )
+    };
+    let Some(cfg_path) = item.server_config.as_ref() else {
+        return (fallback(false), None);
+    };
+    let other_overrides = config::Overrides {
+        server_config: Some(cfg_path.clone()),
+        data_dir: Some(item_dir.to_path_buf()),
+        token_file: item.token_file.clone(),
+        listen: item.listen,
+        ..Default::default()
+    };
+    match config::resolve_with_source(&other_overrides, env, cwd) {
+        Ok((cfg, _)) => (cfg, None),
+        Err(err) => (fallback(cfg_path.exists()), Some(err.to_string())),
+    }
+}
+
 /// Run either read-only store trim preview (plain `wx daemon doctor`) or
 /// offline store trimming (`wx daemon doctor --fix`) for one data folder.
 #[allow(clippy::too_many_arguments)]
@@ -40,7 +124,7 @@ pub(super) fn run_folder_trim(
     data_dir_exists: bool,
     config_ok: bool,
     data_dir_ok: bool,
-    storage_key_file: Option<&Path>,
+    server_config: &config::ServerConfig,
     daemon_running: bool,
     daemon_pid: Option<u32>,
     daemon_owner: Option<DaemonOwner>,
@@ -52,6 +136,8 @@ pub(super) fn run_folder_trim(
     checks: &mut Vec<Check>,
     store_trims: &mut Vec<AccountTrimEntry>,
 ) {
+    let storage_key_file = server_config.storage_key_file.as_deref();
+    let allow_unsafe_protocol = server_config.allow_unsafe_protocol;
     let now = chrono::Utc::now().timestamp();
     if fix {
         if daemon_running {
@@ -69,6 +155,7 @@ pub(super) fn run_folder_trim(
             apply_stopped_store_trims(
                 raw_data_dir,
                 storage_key_file,
+                allow_unsafe_protocol,
                 registry_ok,
                 account_ids,
                 registered_ids,
@@ -94,6 +181,7 @@ pub(super) fn run_folder_trim(
                 key_path,
                 account_id,
                 now,
+                allow_unsafe_protocol,
                 checks,
                 store_trims,
             );
@@ -103,12 +191,14 @@ pub(super) fn run_folder_trim(
 
 /// Preview what `--fix` would trim on one stopped, healthy registered account
 /// without writing to the data folder or acquiring `owner.lock`.
+#[allow(clippy::too_many_arguments)]
 fn preview_stopped_account(
     control_path: &Path,
     media_dir: &Path,
     storage_key: &Path,
     account_id: &str,
     now: i64,
+    allow_unsafe_protocol: bool,
     checks: &mut Vec<Check>,
     store_trims: &mut Vec<AccountTrimEntry>,
 ) {
@@ -118,22 +208,40 @@ fn preview_stopped_account(
         storage_key,
         account_id,
         now,
+        allow_unsafe_protocol,
     ) {
         Ok(Some(report)) => {
             let file_before = format_bytes(report.file_bytes_before.max(0) as u64);
             let free_before = format_bytes(report.free_bytes_before.max(0) as u64);
             let reclaim = format_bytes(report.reclaimed_bytes.max(0) as u64);
-            if let Some(warning) = &report.vault_warning {
+            if report.vault_warning.is_some() || report.media_warning.is_some() {
+                let mut warnings = Vec::new();
+                if let Some(warning) = &report.vault_warning {
+                    warnings.push(warning.as_str());
+                }
+                if let Some(warning) = &report.media_warning {
+                    warnings.push(warning.as_str());
+                }
+                let next = match (&report.vault_warning, &report.media_warning) {
+                    (Some(_), Some(_)) => concat!(
+                        "Check storage-key permissions/integrity, copy any existing .bin files ",
+                        "from agent/media into a new normal folder owned by your user before ",
+                        "replacing it, then run `wx daemon doctor --fix` while stopped."
+                    ),
+                    (Some(_), None) => {
+                        "Check storage-key permissions and integrity, then run `wx daemon doctor --fix` while stopped."
+                    }
+                    (None, Some(_)) => MEDIA_DIRECTORY_REPLACE_HINT,
+                    (None, None) => unreachable!(),
+                };
                 checks.push(Check::warn(
                     format!("account.{account_id}.trim"),
                     format!(
-                        "Account {account_id} control.sqlite is {file_before} ({free_before} free); partial trim preview ({} row(s), about {reclaim}): {warning}",
-                        report.total_rows_removed
+                        "Account {account_id} control.sqlite is {file_before} ({free_before} free); partial trim preview ({} row(s), about {reclaim}): {}",
+                        report.total_rows_removed,
+                        warnings.join("; ")
                     ),
-                    Some(
-                        "Check storage-key permissions and integrity, then run `wx daemon doctor --fix` while stopped."
-                            .into(),
-                    ),
+                    Some(next.into()),
                 ));
             } else if report.reclaimed_bytes >= WARN_TRIM_RECLAIM_BYTES
                 || report.total_rows_removed >= WARN_TRIM_REMOVED_ROWS
@@ -175,14 +283,24 @@ fn preview_stopped_account(
         }
         Ok(None) => {}
         Err(err) => {
-            checks.push(Check::warn(
-                format!("account.{account_id}.trim"),
-                format!("Could not preview store trim for account {account_id}: {err}"),
-                Some(
-                    "Set TMPDIR to a drive with enough free space to preview, or run `wx daemon doctor --fix` while stopped."
-                        .into(),
-                ),
-            ));
+            if wechat_error::codes::MEDIA_STORAGE_UNSAFE.is_in(&err) {
+                checks.push(Check::warn(
+                    format!("account.{account_id}.trim"),
+                    format!(
+                        "Account {account_id} agent/media is unsafe (symlink, non-directory, or owned by another user)"
+                    ),
+                    Some(MEDIA_DIRECTORY_REPLACE_HINT.into()),
+                ));
+            } else {
+                checks.push(Check::warn(
+                    format!("account.{account_id}.trim"),
+                    format!("Could not preview store trim for account {account_id}: {err}"),
+                    Some(
+                        "Set TMPDIR to a drive with enough free space to preview, or run `wx daemon doctor --fix` while stopped."
+                            .into(),
+                    ),
+                ));
+            }
         }
     }
 }
@@ -211,6 +329,7 @@ pub(super) fn refuse_fix_while_running(
 pub(super) fn apply_stopped_store_trims(
     data_dir: &Path,
     storage_key_file: Option<&Path>,
+    allow_unsafe_protocol: bool,
     registry_ok: bool,
     account_ids: &BTreeSet<String>,
     registered_ids: &BTreeSet<String>,
@@ -261,7 +380,10 @@ pub(super) fn apply_stopped_store_trims(
     }
 
     let store = match Store::open_existing(data_dir) {
-        Ok(store) => store,
+        Ok(store) => {
+            store.set_allow_unsafe_protocol(allow_unsafe_protocol);
+            store
+        }
         Err(err) => {
             checks.push(Check::fail(
                 "store.trim",
@@ -287,23 +409,28 @@ pub(super) fn apply_stopped_store_trims(
                 let after = format_bytes(report.file_bytes_after.max(0) as u64);
                 let free_after = format_bytes(report.free_bytes_after.max(0) as u64);
                 let reclaimed = format_bytes(report.reclaimed_bytes.max(0) as u64);
-                if report.vacuum_skipped_reason.is_some() || report.vault_warning.is_some() {
+                if report.vacuum_skipped_reason.is_some()
+                    || report.vault_warning.is_some()
+                    || report.media_warning.is_some()
+                {
                     let mut notes = Vec::new();
+                    let mut actions = Vec::new();
                     if let Some(reason) = &report.vacuum_skipped_reason {
                         notes.push(format!("VACUUM was skipped: {reason}"));
+                        actions.push("free disk space");
                     }
                     if let Some(warning) = &report.vault_warning {
                         notes.push(warning.clone());
+                        actions.push("check storage-key permissions and integrity");
                     }
-                    let next = if report.vacuum_skipped_reason.is_some()
-                        && report.vault_warning.is_some()
-                    {
-                        "Check storage-key permissions/integrity, free disk space, and run `wx daemon doctor --fix` again."
-                    } else if report.vacuum_skipped_reason.is_some() {
-                        "Free disk space and run `wx daemon doctor --fix` again to run VACUUM."
-                    } else {
-                        "Check storage-key permissions and integrity, then run `wx daemon doctor --fix` again."
-                    };
+                    if let Some(warning) = &report.media_warning {
+                        notes.push(warning.clone());
+                        actions.push(MEDIA_DIRECTORY_REPLACE_ACTION);
+                    }
+                    let next = format!(
+                        "{}, then run `wx daemon doctor --fix` again.",
+                        capitalize_first(&actions.join(", "))
+                    );
                     checks.push(Check::warn(
                         format!("account.{account_id}.trim"),
                         format!(
@@ -311,7 +438,7 @@ pub(super) fn apply_stopped_store_trims(
                             report.total_rows_removed,
                             notes.join("; ")
                         ),
-                        Some(next.into()),
+                        Some(next),
                     ));
                 } else {
                     checks.push(Check::ok(
@@ -328,11 +455,21 @@ pub(super) fn apply_stopped_store_trims(
                 });
             }
             Err(err) => {
-                checks.push(Check::fail(
-                    format!("account.{account_id}.trim"),
-                    format!("Failed to trim account {account_id} control.sqlite: {err}"),
-                    None,
-                ));
+                if wechat_error::codes::MEDIA_STORAGE_UNSAFE.is_in(&err) {
+                    checks.push(Check::fail(
+                        format!("account.{account_id}.trim"),
+                        format!(
+                            "Account {account_id} agent/media is unsafe (symlink, non-directory, or owned by another user)"
+                        ),
+                        Some(MEDIA_DIRECTORY_REPLACE_HINT.into()),
+                    ));
+                } else {
+                    checks.push(Check::fail(
+                        format!("account.{account_id}.trim"),
+                        format!("Failed to trim account {account_id} control.sqlite: {err}"),
+                        None,
+                    ));
+                }
             }
         }
     }
@@ -373,6 +510,9 @@ pub(super) fn render_store_trims(out: &mut String, trims: &[AccountTrimEntry]) {
                 if let Some(warning) = &r.vault_warning {
                     let _ = writeln!(out, "  Warning: {warning}");
                 }
+                if let Some(warning) = &r.media_warning {
+                    let _ = writeln!(out, "  Warning: {warning}");
+                }
             }
             TrimMode::Applied => {
                 let vacuum_label = if r.vacuumed { "complete" } else { "skipped" };
@@ -390,6 +530,9 @@ pub(super) fn render_store_trims(out: &mut String, trims: &[AccountTrimEntry]) {
                     );
                 }
                 if let Some(warning) = &r.vault_warning {
+                    let _ = writeln!(out, "  Warning: {warning}");
+                }
+                if let Some(warning) = &r.media_warning {
                     let _ = writeln!(out, "  Warning: {warning}");
                 }
             }
@@ -449,6 +592,17 @@ pub(super) fn render_store_trims(out: &mut String, trims: &[AccountTrimEntry]) {
     }
 }
 
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 #[path = "doctor_trim_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "doctor_unsafe_tests.rs"]
+mod unsafe_tests;

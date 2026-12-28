@@ -34,9 +34,11 @@ mod chat_history_items;
 mod content;
 #[path = "media_favorites.rs"]
 pub(crate) mod favorites;
+#[path = "media_file_continue.rs"]
+mod file_continue;
 pub(crate) use content::VerifiedContent;
 #[path = "media_discovery.rs"]
-mod discovery;
+pub(crate) mod discovery;
 use discovery::discover;
 #[path = "media_download.rs"]
 mod download;
@@ -66,6 +68,12 @@ mod send;
 mod send_admit;
 #[path = "media_send_projection.rs"]
 mod send_projection;
+#[cfg(test)]
+#[path = "media_stop_owner_tests.rs"]
+mod stop_owner_tests;
+#[cfg(test)]
+#[path = "media_stop_tests.rs"]
+mod stop_tests;
 #[cfg(test)]
 pub(crate) use send_projection::ProjectionTestHooks;
 #[path = "media_send_time.rs"]
@@ -796,7 +804,7 @@ impl Core {
         if self.store.media_job(account, id)?.kind == SEND_BATCH_KIND {
             return self.retry_media_batch(account, id);
         }
-        let row = self.store.retry_media_job(account, id)?;
+        let row = self.retry_reserved_or_ordinary_media_job(account, id)?;
         self.spawn_media_worker(account, id);
         Ok(public_job(account, &row))
     }
@@ -881,6 +889,9 @@ impl Core {
         )
     }
     pub fn resume_media_jobs(self: &Arc<Self>) -> Result<usize> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut n = 0;
         for account in self.store.accounts()? {
             for id in self.store.pending_media_projections(&account.id)? {
@@ -911,6 +922,9 @@ impl Core {
         Ok(n)
     }
     pub(crate) fn spawn_media_worker(self: &Arc<Self>, account: &str, id: &str) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let core = self.clone();
         let account = account.to_string();
         let id = id.to_string();
@@ -920,7 +934,7 @@ impl Core {
             #[cfg(test)]
             let _worker_guard = worker_guard;
             let result = core.clone().run_media_worker(&account, &id).await;
-            if result.is_err() {
+            if result.is_err() && !core.stopping.load(Ordering::Acquire) {
                 let _ = core.fail_media_job(&account, &id, "worker_interrupted");
             }
         });
@@ -1395,6 +1409,9 @@ impl Core {
         })
     }
     async fn run_media_worker(self: Arc<Self>, account: &str, id: &str) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let kind = self.store.media_job(account, id)?.kind;
         if kind == SEND_BATCH_KIND {
             return self.run_media_batch(account, id).await;
@@ -1422,7 +1439,7 @@ impl Core {
             Some(self.lock_media_job(account).await?)
         };
         let guard = self.lock_account(account).await?;
-        if kind != "sticker_prepare" && self.media_network_suspended(account)? {
+        if self.stopping.load(Ordering::Acquire) {
             return Ok(());
         }
         let core = self.clone();
@@ -1436,6 +1453,12 @@ impl Core {
                 guard: Some(guard),
                 runtime,
             };
+            if core.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if kind != "sticker_prepare" && core.media_network_suspended(&account)? {
+                return Ok(());
+            }
             if !core.store.claim_media_job(&account, &id)? {
                 return Ok(());
             }
@@ -1456,8 +1479,22 @@ impl Core {
                 core.perform_media_send_guarded(&account, &id, Some(&mut permit))
             };
             if let Err(error) = outcome {
-                core.record_media_failure_diagnostics(&account, &id, &error)?;
-                core.fail_media_job(&account, &id, &classify_error(&error))?;
+                if core.stopping.load(Ordering::Acquire) && is_stop_interruption(&error) {
+                    match core.pause_media_job_on_stop(&account, &id)? {
+                        wechat_store::PauseOnStop::Paused
+                        | wechat_store::PauseOnStop::AlreadySettled => return Ok(()),
+                        wechat_store::PauseOnStop::Settle(settle_code) => {
+                            if settle_code == codes::MEDIA_WORKER_STOPPING {
+                                core.record_media_failure_diagnostics(&account, &id, &error)?;
+                            }
+                            core.fail_media_job(&account, &id, settle_code.as_str())?;
+                        }
+                    }
+                } else {
+                    let code = classify_error(&error);
+                    core.record_media_failure_diagnostics(&account, &id, &error)?;
+                    core.fail_media_job(&account, &id, &code)?;
+                }
             }
             let _ = core.schedule_sticker_reconciliation(&account);
             Ok(())
@@ -1532,6 +1569,13 @@ impl Core {
         let row = self.store.media_job(account, id)?;
         ensure!(!row.cancel_requested, codes::MEDIA_CANCELLED);
         ensure!(
+            matches!(
+                wechat_store::JobState::of(&row.state),
+                Some(wechat_store::JobState::Queued | wechat_store::JobState::Running)
+            ),
+            codes::MEDIA_AUTHORIZATION_CHANGED
+        );
+        ensure!(
             self.store.runtime(account, "logged-out")?.is_none(),
             codes::AUTH_REQUIRED
         );
@@ -1588,17 +1632,24 @@ impl Core {
         if matches!(
             row.state.as_str(),
             "available" | "accepted" | "needs_review"
-        ) {
+        ) || (row.kind == "send" && row.phase == "completed")
+        {
             return Ok(());
         }
+        let reserved_readback_uncertain = self.is_reserved_readback_uncertain(account, &row, code);
+        let retryable_reserved_uploading =
+            self.is_retryable_reserved_uploading_failure(account, &row, code);
         let uncertain =
             matches!(
                 row.kind.as_str(),
                 "send" | "sticker_saved" | "sticker_pack" | "sticker_send" | "sticker_acquire"
-            ) && (matches!(row.phase.as_str(), "reserving" | "uploading" | "submitting")
+            ) && ((matches!(row.phase.as_str(), "reserving" | "uploading" | "submitting")
+                && !retryable_reserved_uploading)
+                || reserved_readback_uncertain
                 || matches!(
                     code,
                     "file_reservation_needs_review"
+                        | "file_upload_continue_expired"
                         | "media_authorization_changed"
                         | "sticker_submission_needs_review"
                 ));
@@ -1631,6 +1682,7 @@ impl Core {
                         | "media_cancelled"
                         | "media_disconnected"
                         | "auth_required"
+                        | "media_storage_full"
                         | "channels_download_failed"
                         | "channels_integrity_failed"
                 )
@@ -2269,7 +2321,7 @@ fn profile_failure_diagnostic(error: &anyhow::Error) -> Option<serde_json::Value
 #[path = "media_error_codes.rs"]
 mod error_codes;
 pub(crate) use error_codes::classify_error;
-use error_codes::{cdn_download_failure, classified_chain_codes};
+use error_codes::{cdn_download_failure, classified_chain_codes, is_stop_interruption};
 fn validate_destination(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
@@ -2466,7 +2518,10 @@ impl Core {
             return Ok(false);
         }
         ensure!(
-            self.store.media_job(account, id)?.phase != "reserving",
+            matches!(
+                wechat_store::JobPhase::of(&self.store.media_job(account, id)?.phase),
+                Some(wechat_store::JobPhase::Queued | wechat_store::JobPhase::Preparing)
+            ),
             codes::FILE_RESERVATION_NEEDS_REVIEW
         );
         // CGI6691 can create account state. Persist this boundary first and
@@ -2493,11 +2548,12 @@ impl Core {
             &format!("media-job:{id}"),
             &row.payload,
         )?)?;
+        self.preflight_reserved_file_continue(&row, &plan)?;
         self.progress_media(account, id, 0, None)?;
         // The upload is decrypted once into a private file, checked against its
         // record, and removed when this run returns. Large files and original
         // videos are read from it in steps; nothing here holds them in memory.
-        let (source, source_file) = self.source_file(account, &plan.request.source_id)?;
+        let (source, source_file) = self.load_send_source_file(account, id, &plan)?;
         let source_len = usize::try_from(source.byte_length)?;
         let job = send::SendUpload {
             account,
@@ -2518,7 +2574,7 @@ impl Core {
             self.prepare_send_video(job, permit.as_deref_mut(), &mut plan, &mut state)?;
         }
         if plan.request.kind == MediaKind::Voice {
-            return self.send_voice_notes(job, &mut plan, &mut state);
+            return self.send_voice_notes(job, permit.as_deref_mut(), &mut plan, &mut state);
         }
         if initialize_file_upload_ids(&mut plan, source_len)? {
             ensure!(
@@ -2597,15 +2653,29 @@ impl Core {
         receipt: wechat_protocol::media_send::MediaSendResult,
     ) -> Result<()> {
         let mut row = self.store.media_job(account, id)?;
+        let reserved_rejected = receipt.status == wechat_protocol::media_send::SendStatus::Rejected
+            && self.send_plan_has_reservation(account, &row);
         row.state = match receipt.status {
             wechat_protocol::media_send::SendStatus::ServerAccepted => "accepted",
             wechat_protocol::media_send::SendStatus::Rejected => "failed",
             wechat_protocol::media_send::SendStatus::NeedsReview => "needs_review",
         }
         .into();
+        row.error_code = if reserved_rejected {
+            Some(codes::FILE_UPLOAD_RESERVATION_REJECTED.as_str().into())
+        } else {
+            None
+        };
         row.phase = "completed".into();
         row.retryable = false;
         row.data["serverMessageId"] = receipt.server_message_id.clone().into();
+        if receipt.status == wechat_protocol::media_send::SendStatus::Rejected
+            && receipt.service_code != 0
+        {
+            row.data["result"]["serviceCode"] = receipt.service_code.into();
+        } else if let Some(result) = row.data["result"].as_object_mut() {
+            result.remove("serviceCode");
+        }
         row.data["result"]["nativeReceipt"] = serde_json::to_value(receipt)?;
         if row.state == "accepted" {
             crate::recall_window::note_accepted(&mut row.data, chrono::Utc::now().timestamp());

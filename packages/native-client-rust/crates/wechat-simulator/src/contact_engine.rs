@@ -7,12 +7,33 @@
 use super::*;
 use wechat_protocol::ContactRpc;
 
+#[path = "clawbot_engine.rs"]
+pub(super) mod clawbot;
 #[path = "label_engine.rs"]
 pub(super) mod labels;
 #[path = "contact_notes_engine.rs"]
 pub(super) mod notes;
 #[path = "openim_engine.rs"]
 pub(super) mod openim;
+
+/// Whether `peer` is a seeded WeCom, ClawBot or Official Account fixture peer.
+pub(super) fn is_seeded_peer(db: &Connection, account: &str, peer: &str) -> Result<bool> {
+    Ok(openim::is_contact(db, account, peer)?
+        || clawbot::is_known(peer)
+        || super::official_accounts::is_known(peer))
+}
+
+/// Dispatch one of the simulator's opt-in contact fixture seeds.
+pub(super) fn seed_fixture(db: &mut Connection, control: Control) -> Result<Value> {
+    match control {
+        Control::SeedWecom { account } => openim::seed_contact(db, &account),
+        Control::SeedOfficialAccounts { account } => {
+            super::official_accounts::seed_official_accounts(db, &account)
+        }
+        Control::SeedClawbot { account } => clawbot::seed_clawbot(db, &account),
+        _ => bail!("unsupported_simulator_fixture"),
+    }
+}
 
 /// Chats Only, Hide My Posts and Hide Their Posts, as contact flag bits.
 pub(super) const PRIVACY_MASKS: u64 = 0x800000 | 0x100 | 0x10000;
@@ -64,6 +85,7 @@ pub(super) fn create(db: &Connection) -> Result<()> {
             account TEXT NOT NULL, username TEXT NOT NULL, ids TEXT NOT NULL,
             PRIMARY KEY(account,username));",
     )?;
+    super::official_accounts::create(db)?;
     openim::create(db)
 }
 
@@ -81,6 +103,9 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &ContactRpc) -
     let fields = p::decode(&rpc.body)?;
     let tx = db.transaction()?;
     let reply = match rpc.cgi {
+        106 => super::official_accounts::search(&fields)?,
+        137 => super::official_accounts::follow(&tx, &session.account, &fields)?,
+        359 => super::official_accounts::click_menu(&tx, &session.account, &fields)?,
         453 => openim::resource(&fields)?,
         681 => mod_contact(&tx, &session.account, &fields)?,
         575 => notes::upload(&tx, &session.account, &fields)?,
@@ -89,6 +114,8 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &ContactRpc) -
         810 => openim::sync(&tx, &session.account, &fields)?,
         3990 => privacy(&tx, &session.account, &fields)?,
         635..=639 => labels::mutate(&tx, &session.account, rpc.cgi, &fields)?,
+        12607 => clawbot::oplog(&tx, &session.account, &fields)?,
+        15915 => clawbot::contacts(&tx, &session.account, &fields)?,
         _ => bail!("unsupported_simulator_contact_operation"),
     };
     tx.commit()?;
@@ -107,6 +134,16 @@ fn mod_contact(db: &Connection, account: &str, fields: &[p::Field]) -> Result<Ve
     let payload = p::unbuffer(p::data(&item, 2)?)?;
     match p::scalar(&item, 1)? {
         2 => {}
+        4 => {
+            let del = p::decode(&payload)?;
+            let username = sk(&del, 1)?;
+            ensure!(
+                super::official_accounts::is_known(&username),
+                "unsupported_simulator_contact_operation"
+            );
+            super::official_accounts::unfollow(db, account, &username)?;
+            return accepted();
+        }
         54 => {
             notes::set_description(db, account, &payload)?;
             return accepted();
@@ -115,7 +152,10 @@ fn mod_contact(db: &Connection, account: &str, fields: &[p::Field]) -> Result<Ve
     }
     let payload = p::decode(&payload)?;
     let username = sk(&payload, 1)?;
-    friend(&username)?;
+    let is_oa = super::official_accounts::is_known(&username);
+    if !is_oa {
+        friend(&username)?;
+    }
     for n in 1..=14 {
         ensure!(
             p::optional(&payload, n)?.is_some(),
@@ -132,6 +172,14 @@ fn mod_contact(db: &Connection, account: &str, fields: &[p::Field]) -> Result<Ve
     let current_flag = p::scalar(&current, 8)?;
     let new_flag = p::scalar(&payload, 8)?;
     let diff = current_flag ^ new_flag;
+    if is_oa {
+        ensure!(
+            diff.count_ones() == 1 && diff == 0x40,
+            "invalid_simulator_contact_flags"
+        );
+        super::official_accounts::set_starred(db, account, &username, new_flag & 0x40 != 0)?;
+        return accepted();
+    }
     let (current_remark, current_bits) = settings(db, account, &username)?;
     if diff == 0 {
         ensure!(

@@ -27,7 +27,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "contact",
             origin: None,
         };
@@ -76,7 +76,7 @@ impl Store {
         let staged = SyncStage {
             id,
             payload,
-            received_cursor,
+            received_cursor: Some(received_cursor),
             stream: "openim",
             origin: None,
         };
@@ -99,5 +99,60 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )? as usize)
         })
+    }
+
+    /// Stage a message batch from a stream that keeps its own position (such as
+    /// ClawBot `bypsync`), leaving the main message `received-cursor` and
+    /// `cursor-projection-needed` marker untouched.
+    pub fn stage_sync_without_cursor_if_new(
+        &self,
+        account: &str,
+        id: &str,
+        payload: &[u8],
+        origin: &str,
+    ) -> Result<bool> {
+        let staged = SyncStage {
+            id,
+            payload,
+            received_cursor: None,
+            stream: "message",
+            origin: Some(origin),
+        };
+        self.stage_sync_stream(account, staged)
+    }
+}
+
+#[cfg(test)]
+mod cursor_free_stage_tests {
+    use super::*;
+
+    #[test]
+    fn stage_sync_without_cursor_leaves_main_cursor_and_needed_marker_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        store.create_account("test").unwrap();
+        store
+            .put_runtime("test", "received-cursor", b"main-cursor")
+            .unwrap();
+        assert!(!store.pending_cursor_projection("test").unwrap());
+        assert!(store
+            .stage_sync_without_cursor_if_new("test", "clawbot:1", b"sealed", "live")
+            .unwrap());
+        assert!(!store
+            .stage_sync_without_cursor_if_new("test", "clawbot:1", b"sealed", "catchup")
+            .unwrap());
+        assert_eq!(
+            store.runtime("test", "received-cursor").unwrap().as_deref(),
+            Some(b"main-cursor".as_slice())
+        );
+        assert!(!store.pending_cursor_projection("test").unwrap());
+        assert_eq!(
+            store
+                .runtime("test", "apply-origin:clawbot:1")
+                .unwrap()
+                .as_deref(),
+            Some(b"live".as_slice())
+        );
+        assert_eq!(store.pending_sync("test").unwrap().len(), 1);
     }
 }

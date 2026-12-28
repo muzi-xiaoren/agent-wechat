@@ -201,6 +201,8 @@ export function seeder(stack, { templates } = {}) {
     },
     /** Moves the simulator clock, which stamps every message created afterwards. */
     advance: (seconds) => stack.control({ op: "advance", seconds }),
+    /** Seeds synthetic followed Official Accounts, multi-article pushes, and a template card. */
+    seedOfficialAccounts: (account = ACCOUNT) => stack.control({ op: "seed_official_accounts", account: account.id }),
     /**
      * Signs an account out on the hub only and keeps its saved sign-in, as
      * `wx auth logout --local` does. The next `auto` sign-in tries the saved one.
@@ -320,6 +322,17 @@ export function seeder(stack, { templates } = {}) {
         "the WeCom contact and company wording to sync",
         async () => (await client.contacts(account.id)).items.find((item) => item.id === "sim_wecom@openim"),
         (contact) => Boolean(contact?.classification?.openIm?.wordings?.some((w) => w.text === "Acme Corp")),
+      );
+    },
+    /** Seed the synthetic ClawBot conversation (`sim_clawbot@weclaw`) and wait until its exchange projects. */
+    async seedClawBot(account = ACCOUNT) {
+      await stack.control({ op: "seed_clawbot", account: account.id });
+      await client.sync(account.id);
+      await sim.settled("sim_clawbot@weclaw", 2);
+      return until(
+        "the ClawBot contact name to project",
+        () => client.thread(account.id, "sim_clawbot@weclaw"),
+        (thread) => thread?.displayName === "ClawBot Helper",
       );
     },
     /** Create one contact label via the daemon and wait until the operation succeeds. */

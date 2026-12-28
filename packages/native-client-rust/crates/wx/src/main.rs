@@ -41,6 +41,8 @@ mod me_cli;
 mod messages_send_args;
 mod miniprogram_cli;
 mod moments_cli;
+mod official_accounts_cli;
+mod open_files;
 mod outcome;
 mod output;
 mod parent_watch;
@@ -62,6 +64,9 @@ mod store_cli;
 mod transcribe_cli;
 mod transfer_commands;
 mod translate_cli;
+mod unsafe_cli;
+mod unsafe_projections_cli;
+mod unsafe_pushes_cli;
 mod wait;
 use messages_send_args::MessageSendArgs;
 use outcome::{failure, set_exit};
@@ -294,6 +299,12 @@ enum Command {
         #[command(subcommand)]
         command: moments_cli::MomentsCommand,
     },
+    /// List followed Official Accounts, inspect or refresh profiles, and read their article feed.
+    #[command(name = "official-accounts")]
+    OfficialAccounts {
+        #[command(subcommand)]
+        command: official_accounts_cli::OfficialAccountsCommand,
+    },
     /// Read or send messages and retrieve their attachments.
     Messages {
         #[command(subcommand)]
@@ -320,6 +331,12 @@ enum Command {
     Store {
         #[command(subcommand)]
         command: StoreCommand,
+    },
+    /// UNSUPPORTED: Opt-in unsafe protocol escape hatches (disabled by default; set schemaVersion = 1 and allowUnsafeProtocol = true in ~/.config/agent-wechat/server/config.toml, $XDG_CONFIG_HOME/agent-wechat/server/config.toml, or --server-config / AGENT_WECHAT_SERVER_CONFIG, with dedicated unsafe-* scopes).
+    #[command(hide = true)]
+    Unsafe {
+        #[command(subcommand)]
+        command: unsafe_cli::UnsafeCommand,
     },
 }
 #[derive(Subcommand)]
@@ -869,10 +886,16 @@ enum MessageCommand {
         #[command(subcommand)]
         command: MediaJobAction,
     },
-    /// List messages in a chat.
+    /// List messages in a chat, or search messages across every chat when no chat ID is given.
     List {
-        /// Chat ID from wx chats list.
-        thread: String,
+        /// Chat ID from wx chats list. Omit to search or list across every chat in the account.
+        thread: Option<String>,
+        /// Only list messages matching this text; repeat it with --cursor to scan older history.
+        #[arg(long)]
+        search: Option<String>,
+        /// Only list messages from chats of this kind when no chat ID is given: direct, group or system.
+        #[arg(long, value_parser = ["direct", "group", "system"], conflicts_with = "thread")]
+        kind: Option<String>,
         /// Continue from the next-page cursor of the previous result.
         #[arg(long)]
         cursor: Option<String>,
@@ -1274,6 +1297,9 @@ async fn serve(
     json: bool,
     parent: Option<parent_watch::ParentWatch>,
 ) -> Result<()> {
+    if let Err(error) = open_files::raise_limit() {
+        eprintln!("[wx] could not raise the limit on open files: {error}");
+    }
     let supplied = if token_stdin {
         if config.token_explicit {
             bail!("--token-stdin cannot be combined with a configured tokenFile");
@@ -1289,7 +1315,8 @@ async fn serve(
     let mut options = wechat_hub::Options::new(&config.data_dir)
         .listen(config.listen)
         .token(token)
-        .computer_name(config.computer_name);
+        .computer_name(config.computer_name)
+        .allow_unsafe_protocol(config.allow_unsafe_protocol);
     if let Some(path) = &config.storage_key_file {
         options = options.storage_key_file(path);
     }

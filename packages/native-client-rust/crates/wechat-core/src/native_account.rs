@@ -2,7 +2,11 @@
 use super::*;
 use crate::async_bridge::block_on;
 use wechat_error::codes;
+use wechat_protocol::clawbot::is_clawbot_chat;
 use wechat_protocol::{AccountPersistence, AsyncAccountRequest, NativeClient};
+
+#[path = "native_clawbot.rs"]
+mod clawbot;
 
 pub(super) struct BoundUpstream {
     client: NativeClient,
@@ -21,10 +25,13 @@ struct PersistAccount {
 
 impl AccountPersistence for PersistAccount {
     fn persist(&self, previous: &AccountState, accepted: &AccountState) -> Result<()> {
-        let shared = self.shared.upgrade().context("account runtime stopped")?;
+        let shared = self
+            .shared
+            .upgrade()
+            .context(codes::ACCOUNT_RUNTIME_STOPPED)?;
         anyhow::ensure!(
             !shared.stopping.load(Ordering::Acquire),
-            "account runtime stopped"
+            codes::ACCOUNT_RUNTIME_STOPPED
         );
         // This view never reads/reenters the native account registry or owner.
         let core = Core {
@@ -74,18 +81,20 @@ impl Core {
             self.upstream.uses_account_owner(),
             codes::UNSUPPORTED_SIMULATOR_OPERATION
         );
+        #[cfg(test)]
+        self.media_projection_hooks.fire_before_native_account();
         let mut owners = self
             .native_accounts
             .lock()
             .map_err(|_| anyhow::anyhow!("account manager unavailable"))?;
         anyhow::ensure!(
             !self.stopping.load(Ordering::Acquire),
-            "account runtime stopped"
+            codes::ACCOUNT_RUNTIME_STOPPED
         );
         if let Some(owner) = owners.get(account) {
             return owner
                 .as_ref()
-                .context("account runtime stopped")?
+                .context(codes::ACCOUNT_RUNTIME_STOPPED)?
                 .with_request_options(options);
         }
         anyhow::ensure!(
@@ -121,8 +130,11 @@ impl Core {
         if !self.upstream.uses_account_owner() {
             return Ok(self.upstream.clone());
         }
+        let client = self.native_account(account, NativeOptions::default())?;
+        #[cfg(test)]
+        self.media_projection_hooks.fire_after_native_account();
         Ok(Arc::new(BoundUpstream {
-            client: self.native_account(account, NativeOptions::default())?,
+            client,
             transport: self
                 .upstream
                 .protocol_transport()
@@ -173,7 +185,7 @@ impl Core {
             .map_err(|_| anyhow::anyhow!("account manager unavailable"))?;
         match owners.get(account) {
             Some(Some(client)) => Ok(Some(client.account_lease()?)),
-            Some(None) => bail!("account runtime stopped"),
+            Some(None) => bail!(codes::ACCOUNT_RUNTIME_STOPPED),
             None => Ok(None),
         }
     }
@@ -259,11 +271,10 @@ impl Core {
         snapshot: &mut AccountState,
         operation: impl AsyncFnOnce(&mut AsyncAccountRequest) -> Result<T>,
     ) -> Result<T> {
-        mirror(
-            &self.native_account(account, NativeOptions::default())?,
-            snapshot,
-            operation,
-        )
+        let client = self.native_account(account, NativeOptions::default())?;
+        #[cfg(test)]
+        self.media_projection_hooks.fire_after_native_account();
+        mirror(&client, snapshot, operation)
     }
 }
 
@@ -554,6 +565,14 @@ impl crate::upstream::Upstream for BoundUpstream {
         version: u32,
         md5: &str
     ) -> wechat_protocol::miniprogram::MiniProgramPackageLink => mini_program_package_link);
+    forward!(sync_official_account_attributes(
+        username: &str,
+        last_attr_version: &[u8]
+    ) -> wechat_protocol::official_accounts::BizAttrSyncReply => sync_official_account_attributes);
+    forward!(official_account_notices(
+        username: &str,
+        action: wechat_protocol::official_accounts::SubscribeMsgReadAction
+    ) -> wechat_protocol::official_accounts::SubscribeMsgReply => official_account_notices);
     forward!(receive_red_packet(
         red_packet: &wechat_protocol::red_packets::RedPacketRef
     ) -> wechat_protocol::red_packets::RedPacketReceiveReply => receive_red_packet);
@@ -569,6 +588,16 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(remove_message_reminder(id: &str) -> () => remove_message_reminder);
     forward!(message_reminders(
     ) -> Vec<wechat_protocol::message_reminders::PendingMessageReminder> => message_reminders);
+    forward!(fetch_text_status_icons(
+        active_at: Option<u32>
+    ) -> wechat_protocol::text_status::TextStatusIconCatalog => fetch_text_status_icons);
+    forward!(fetch_text_status_histories(
+        limit: u32
+    ) -> Vec<wechat_protocol::text_status::TextStatusEntry> => fetch_text_status_histories);
+    forward!(publish_text_status(
+        input: &wechat_protocol::text_status::PublishTextStatusInput
+    ) -> wechat_protocol::text_status::TextStatusEntry => publish_text_status);
+    forward!(clear_text_status(status_id: &str) -> () => clear_text_status);
     forward!(translate_texts(
         items: &[wechat_protocol::msg_translate::TranslateTextInput],
         target_lang: &str
@@ -676,9 +705,36 @@ impl crate::upstream::Upstream for BoundUpstream {
     }
     forward!(download_voice(server_id: u64, length: u32, offset: u32) -> wechat_protocol::VoiceChunk => download_voice_chunk);
     forward!(download_app_attach(request: &wechat_protocol::AppAttachRequest) -> wechat_protocol::AppAttachChunk => download_app_attach_chunk);
-    forward!(notify_read(request: &wechat_protocol::SessionReadNotification) -> wechat_protocol::SessionReadReply => notify_read_session);
+    fn notify_read(
+        &self,
+        state: &mut AccountState,
+        request: &wechat_protocol::SessionReadNotification,
+    ) -> Result<wechat_protocol::SessionReadReply> {
+        let clawbot = is_clawbot_chat(&request.peer_username);
+        mirror(&self.client, state, async |upstream| {
+            if clawbot {
+                upstream.notify_clawbot_read(request).await
+            } else {
+                upstream.notify_read_session(request).await
+            }
+        })
+    }
     forward!(sync_typing_tickets(synckey: u64, scene: u32) -> wechat_protocol::typing::TypingTicketSyncReply => sync_typing_tickets);
-    forward!(notify_session_mark(request: &wechat_protocol::SessionMarkNotification) -> wechat_protocol::SessionReadReply => notify_session_mark);
+    forward!(clawbot_sync(position: &[u8]) -> wechat_protocol::clawbot::ClawBotSyncPage => clawbot_sync);
+    fn notify_session_mark(
+        &self,
+        state: &mut AccountState,
+        request: &wechat_protocol::SessionMarkNotification,
+    ) -> Result<wechat_protocol::SessionReadReply> {
+        let clawbot = is_clawbot_chat(&request.peer_username);
+        mirror(&self.client, state, async |upstream| {
+            if clawbot {
+                upstream.notify_clawbot_mark(request).await
+            } else {
+                upstream.notify_session_mark(request).await
+            }
+        })
+    }
     forward!(notify_moment_notices_read(request: &wechat_protocol::MomentNoticesReadNotification) -> wechat_protocol::SessionReadReply => notify_moment_notices_read);
     forward!(send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> wechat_protocol::media_send::MediaSendResult => send_share);
     forward!(send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> wechat_protocol::media_send::MediaSendResult => send_quote);
@@ -743,6 +799,12 @@ impl crate::upstream::Upstream for BoundUpstream {
         client_message_id: u32,
         before_submit: crate::upstream::TextSendGuard,
     ) -> Result<wechat_protocol::TextSendResult> {
+        if is_clawbot_chat(destination) {
+            let id = client_message_id.to_string();
+            let message = wechat_protocol::clawbot::ClawBotMessage::Text(content.into());
+            let sent = self.send_clawbot(state, destination, &id, message, before_submit)?;
+            return Ok(clawbot::text_result(sent));
+        }
         mirror(&self.client, state, async |request| {
             request
                 .send_text_guarded(
@@ -755,6 +817,17 @@ impl crate::upstream::Upstream for BoundUpstream {
                     },
                     before_submit,
                 )
+                .await
+        })
+    }
+    fn raw_authenticated_rpc_guarded(
+        &self,
+        state: &mut AccountState,
+        request: wechat_protocol::RawRpcRequest,
+        before_submit: crate::upstream::TextSendGuard,
+    ) -> Result<wechat_protocol::RawRpcReply> {
+        mirror(&self.client, state, async move |req| {
+            req.raw_authenticated_rpc_guarded(request, before_submit)
                 .await
         })
     }
@@ -922,6 +995,9 @@ impl crate::upstream::Upstream for BoundUpstream {
         input: crate::upstream::media::MediaSubmission<'_>,
     ) -> Result<wechat_protocol::media_send::MediaSendResult> {
         use crate::upstream::media::MediaBody;
+        if is_clawbot_chat(input.destination) {
+            return self.submit_clawbot_media(state, input);
+        }
         let mut options = wechat_protocol::media_send::MediaSendOptions::new();
         if let Some(group) = input.group {
             options = options.with_group(group);
@@ -959,6 +1035,9 @@ impl crate::upstream::Upstream for BoundUpstream {
                         options,
                     )
                     .await
+            }
+            MediaBody::UploadedVoice { .. } => {
+                anyhow::bail!("Only a ClawBot chat takes an uploaded voice note")
             }
             MediaBody::Voice {
                 encoded,

@@ -90,7 +90,8 @@ impl MediaTransport for MockCdn {
         }
         let bytes = match descriptor.quality {
             MediaQuality::Original => self.0.original_bytes.clone(),
-            _ => self.0.standard_bytes.clone(),
+            MediaQuality::Standard | MediaQuality::Thumbnail => self.0.standard_bytes.clone(),
+            other => bail!("unexpected download quality: {other:?}"),
         };
         progress(bytes.len() as u64, Some(bytes.len() as u64))?;
         Ok(DownloadedMedia {

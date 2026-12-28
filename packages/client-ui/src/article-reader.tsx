@@ -21,6 +21,8 @@ function problemText(problem: ArticleProblem): string {
       return t("articleReader.unavailable");
     case "refused":
       return t("articleReader.refused");
+    case "blocked":
+      return t("articleReader.blocked");
     case "signed_out":
       return t("articleReader.signedOut");
     case "offline":
@@ -30,8 +32,8 @@ function problemText(problem: ArticleProblem): string {
   }
 }
 
-/** Reading again can't help when the message has no article or the account must sign in. */
-const canRetry = (problem: ArticleProblem) => problem !== "not_article" && problem !== "signed_out";
+/** Reading again can't help when the message has no article, WeChat blocked the page, or the account must sign in. */
+const canRetry = (problem: ArticleProblem) => problem !== "not_article" && problem !== "blocked" && problem !== "signed_out";
 
 function publishedOn(value: string | undefined): string | null {
   const time = value ? new Date(value) : null;
@@ -68,21 +70,28 @@ export function ArticleReaderDialog(props: ArticleReaderDialogProps) {
   const sourceKind = source.kind ?? "message";
   const sourceAccountId = source.accountId;
   const sourceTargetId = source.kind === "favorite" ? source.favoriteId : source.kind === "moment" ? source.momentId : source.messageId;
+  const sourceItemIndex = source.kind === "favorite" || source.kind === "moment" ? undefined : source.itemIndex;
 
   useEffect(() => {
     const next: ArticleSource =
       sourceKind === "message"
-        ? { kind: "message", accountId: sourceAccountId, messageId: String(sourceTargetId) }
+        ? {
+            kind: "message",
+            accountId: sourceAccountId,
+            messageId: String(sourceTargetId),
+            ...(sourceItemIndex != null ? { itemIndex: sourceItemIndex } : {}),
+          }
         : sourceKind === "favorite"
           ? { kind: "favorite", accountId: sourceAccountId, favoriteId: Number(sourceTargetId) }
           : { kind: "moment", accountId: sourceAccountId, momentId: String(sourceTargetId) };
     reader.open(next);
     return () => reader.close();
-  }, [reader, sourceKind, sourceAccountId, sourceTargetId]);
+  }, [reader, sourceKind, sourceAccountId, sourceTargetId, sourceItemIndex]);
   const article = view.status === "ready" ? view.article : null;
   const cardTitle = fallbackTitle?.trim() || t("articleReader.label");
   const title = article?.title.trim() || cardTitle;
   const original = webAddress(article?.url ?? fallbackUrl ?? "");
+  const promoteOriginal = view.status === "failed" && view.problem === "blocked" && Boolean(original);
   return (
     <Dialog className="article-dialog" size="xl" padded={false} label={title} busy={view.status === "loading"} onClose={close}>
       <ModalHeader
@@ -108,10 +117,12 @@ export function ArticleReaderDialog(props: ArticleReaderDialogProps) {
                 {copied ? <Check aria-hidden="true" size={14} /> : <Copy aria-hidden="true" size={14} />}
                 <span>{copied ? t("messageActions.copied") : t("articleReader.copyLink")}</span>
               </button>
-              <a className="article-original" href={original} target="_blank" rel="noopener noreferrer">
-                {t("articleReader.openOriginal")}
-                <ArrowUpRight aria-hidden="true" size={14} />
-              </a>
+              {!promoteOriginal && (
+                <a className="article-original" href={original} target="_blank" rel="noopener noreferrer">
+                  {t("articleReader.openOriginal")}
+                  <ArrowUpRight aria-hidden="true" size={14} />
+                </a>
+              )}
             </>
           ) : undefined
         }
@@ -121,18 +132,25 @@ export function ArticleReaderDialog(props: ArticleReaderDialogProps) {
       {article ? (
         <ArticleContent article={article} title={title} />
       ) : view.status === "failed" ? (
-        <div className="article-status" role="alert">
+        <div key="failed" className="article-status" role="alert">
           <Icon name="alert" />
           <strong>{emojiText(cardTitle)}</strong>
           <p>{problemText(view.problem)}</p>
-          {canRetry(view.problem) && (
-            <button type="button" className="secondary" onClick={() => reader.retry()}>
-              {t("articleReader.tryAgain")}
-            </button>
+          {promoteOriginal && original ? (
+            <a className="article-open-primary" href={original} target="_blank" rel="noopener noreferrer">
+              {t("articleReader.openOriginal")}
+              <ArrowUpRight aria-hidden="true" size={14} />
+            </a>
+          ) : (
+            canRetry(view.problem) && (
+              <button type="button" className="secondary" onClick={() => reader.retry()}>
+                {t("articleReader.tryAgain")}
+              </button>
+            )
           )}
         </div>
       ) : (
-        <div className="article-status" role="status">
+        <div key="loading" className="article-status" role="status">
           <Spinner size="md" />
           <strong>{emojiText(cardTitle)}</strong>
           <p>{t("articleReader.loading")}</p>

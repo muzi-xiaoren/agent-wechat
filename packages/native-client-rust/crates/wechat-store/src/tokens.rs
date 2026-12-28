@@ -42,12 +42,39 @@ pub enum TokenScope {
     #[serde(rename = "calls")]
     Calls,
     /// Manage accounts, profile, groups, contacts, pins and mutes. Grants all other
-    /// account scopes on allowed accounts, but never managing tokens or stopping the daemon.
+    /// account scopes on allowed accounts, but never managing tokens, stopping the daemon,
+    /// or calling `/unsafe/*` routes.
     #[serde(rename = "admin")]
     Admin,
+    /// Opt-in unsafe scope for sending raw authenticated WeChat requests (`POST /unsafe/rpc`).
+    /// Never implied by `send`, `admin`, or the default owner token (the owner token can mint
+    /// tokens with this scope, so refusing it directly is an accident guard, not a boundary).
+    #[serde(rename = "unsafe-rpc")]
+    UnsafeRpc,
+    /// Opt-in unsafe scope for reading unrecognized pushes and raw stored non-call messages
+    /// (`GET /unsafe/pushes/*`, `POST /unsafe/pushes/{id}/ack`, `GET /unsafe/messages/{id}/raw`).
+    /// Never implied by `read`, `admin`, or the default owner token.
+    #[serde(rename = "unsafe-read")]
+    UnsafeRead,
+    /// Opt-in unsafe scope for writing and undoing local message projections under
+    /// `/v1/accounts/{account}/unsafe/projections/*`. Never implied by `send`, `admin`,
+    /// or the default owner token.
+    #[serde(rename = "unsafe-save")]
+    UnsafeSave,
 }
 
 impl TokenScope {
+    /// Standard account scopes granted directly to the owner token in auth context.
+    pub const STANDARD: &'static [Self] = &[
+        Self::Read,
+        Self::Media,
+        Self::Send,
+        Self::ReadState,
+        Self::Login,
+        Self::Calls,
+        Self::Admin,
+    ];
+
     /// Every supported token scope in canonical display order.
     pub const ALL: &'static [Self] = &[
         Self::Read,
@@ -57,6 +84,9 @@ impl TokenScope {
         Self::Login,
         Self::Calls,
         Self::Admin,
+        Self::UnsafeRpc,
+        Self::UnsafeRead,
+        Self::UnsafeSave,
     ];
 
     /// Wire name of this scope.
@@ -69,6 +99,9 @@ impl TokenScope {
             Self::Login => "login",
             Self::Calls => "calls",
             Self::Admin => "admin",
+            Self::UnsafeRpc => "unsafe-rpc",
+            Self::UnsafeRead => "unsafe-read",
+            Self::UnsafeSave => "unsafe-save",
         }
     }
 
@@ -82,6 +115,9 @@ impl TokenScope {
             "login" => Some(Self::Login),
             "calls" => Some(Self::Calls),
             "admin" => Some(Self::Admin),
+            "unsafe-rpc" => Some(Self::UnsafeRpc),
+            "unsafe-read" => Some(Self::UnsafeRead),
+            "unsafe-save" => Some(Self::UnsafeSave),
             _ => None,
         }
     }

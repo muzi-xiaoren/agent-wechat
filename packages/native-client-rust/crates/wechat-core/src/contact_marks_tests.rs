@@ -142,3 +142,93 @@ fn a_star_waits_for_a_privacy_change_still_in_flight() {
         .unwrap_err();
     assert!(codes::CONTACT_PRIVACY_PENDING.is_in(&error));
 }
+
+#[test]
+fn clawbot_pin_and_mute_are_excluded_from_ordinary_contact_privacy_guards() {
+    let (_temp, mut core) = super::super::groups::tests::fixture();
+    with_lookup(&mut core, "");
+    let (template_op, _) = core
+        .admit_contact("one", mark(&core, ContactFlag::Star, true), "template-star")
+        .unwrap();
+    let template_record = core.store.contact_mutation("one", &template_op.id).unwrap();
+    let (mut attempt, _) = core.load_contact_attempt(&template_record).unwrap();
+    let clawbot_pin = ContactMutation::SetContactFlag {
+        username: "bot@weclaw".into(),
+        flag: ContactFlag::Pin,
+        on: true,
+        expected_version: None,
+    };
+    attempt.action = clawbot_pin.clone();
+    let request = serde_json::to_vec(&attempt).unwrap();
+    let receipts = serde_json::to_vec(&Receipts::default()).unwrap();
+    let id = "clawbot-pin-active".to_owned();
+    let operation = Operation {
+        id: id.clone(),
+        account_id: "one".into(),
+        kind: "contact_mutation".into(),
+        state: "queued".into(),
+        result: json!({"action":"pin"}),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    core.store
+        .create_contact_mutation(
+            &operation,
+            &id,
+            &digest(&request),
+            &core
+                .vault
+                .seal("one", &purpose(&id, "request"), &request)
+                .unwrap(),
+            &core
+                .vault
+                .seal("one", &purpose(&id, "receipts"), &receipts)
+                .unwrap(),
+        )
+        .unwrap();
+    // Active ClawBot pin does not register as an ordinary privacy-writing mutation.
+    core.ensure_no_active_contact_privacy("one", "bot@weclaw", None)
+        .unwrap();
+    // Active ordinary star still blocks another privacy write for "peer".
+    assert!(codes::CONTACT_PRIVACY_PENDING.is_in(
+        &core
+            .ensure_no_active_contact_privacy("one", "peer", None)
+            .unwrap_err()
+    ));
+    // Even if the guard capacity overflows, ClawBot SetContactFlag is excluded while ordinary is blocked.
+    for index in 0..2001 {
+        let cap_id = format!("clawbot-guard-cap-{index:04}");
+        let op = Operation {
+            id: cap_id.clone(),
+            account_id: "one".into(),
+            kind: "contact_mutation".into(),
+            state: "queued".into(),
+            result: json!({"action":"pin"}),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        core.store
+            .create_contact_mutation(
+                &op,
+                &cap_id,
+                &digest(&request),
+                &core
+                    .vault
+                    .seal("one", &purpose(&cap_id, "request"), &request)
+                    .unwrap(),
+                &core
+                    .vault
+                    .seal("one", &purpose(&cap_id, "receipts"), &receipts)
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    core.ensure_contact_privacy_guard_capacity("one", &clawbot_pin, None)
+        .unwrap();
+    let ordinary_star = mark(&core, ContactFlag::Star, true);
+    assert!(codes::CONTACT_PRIVACY_PENDING.is_in(
+        &core
+            .ensure_contact_privacy_guard_capacity("one", &ordinary_star, None)
+            .unwrap_err()
+    ));
+}

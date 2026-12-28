@@ -28,9 +28,12 @@ mod logout_local_tests;
 mod media;
 mod media_tickets;
 mod message_reminders;
+#[cfg(test)]
+mod message_search_tests;
 mod message_translations;
 mod mini_programs;
 mod moments;
+mod official_accounts;
 mod own_profile;
 mod read_state;
 mod recalls;
@@ -42,9 +45,13 @@ mod send_route;
 mod stickers;
 #[cfg(test)]
 mod test_accounts;
+mod text_status;
 pub(crate) mod tokens;
 mod transfers;
 mod typing;
+mod unsafe_projections;
+mod unsafe_pushes;
+mod unsafe_rpc;
 mod voice_transcripts;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -62,15 +69,11 @@ use routing::ApiRoute;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::fs;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt;
-use std::{
-    fs::{self},
-    io::{Read, Write},
-    path::Path as FsPath,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::Read, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use wechat_core::{Core, LoginRequest};
 use wechat_store::{AccessToken, Store};
@@ -144,6 +147,30 @@ impl Claims {
             }
         }
         Ok(())
+    }
+    fn require_unsafe(
+        &self,
+        account: &str,
+        scope: &str,
+        allow_unsafe_protocol: bool,
+        scope_error: wechat_error::ErrorCode,
+    ) -> ApiResult<()> {
+        if let Some(grant) = &self.grant {
+            if !grant.accounts.iter().any(|v| v == "*" || v == account) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"));
+            }
+        }
+        if !allow_unsafe_protocol {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                wechat_error::codes::UNSAFE_PROTOCOL_DISABLED.as_str(),
+            ));
+        }
+        match &self.grant {
+            None => Err(ApiError::new(StatusCode::FORBIDDEN, scope_error.as_str())),
+            Some(grant) if grant.scopes.iter().any(|s| s == scope) => Ok(()),
+            Some(_) => Err(ApiError::new(StatusCode::FORBIDDEN, scope_error.as_str())),
+        }
     }
     fn valid(&self, store: &Store) -> bool {
         match &self.grant {
@@ -472,24 +499,22 @@ async fn login(
         )?,
     ))
 }
-fn require_operation_scope(claims: &Claims, account: &str, kind: &str) -> ApiResult<()> {
-    if kind == "message_forward" {
-        claims.require(Some(account), "read")?;
-        claims.require(Some(account), "send")?;
-        return Ok(());
+fn require_operation_scope(c: &Claims, a: &str, op: &wechat_store::Operation) -> ApiResult<()> {
+    if op.kind == "message_forward" {
+        c.require(Some(a), "read")?;
+        return c.require(Some(a), "send");
     }
-    claims.require(
-        Some(account),
-        match kind {
-            "login" | "logout" | "forget_credentials" => "login",
-            "media-writeback" => "media",
-            "message_recall"
-            | wechat_store::MOMENT_COMMENT_KIND
-            | wechat_store::MOMENT_POST_KIND => "send",
-            "sync" | "metadata" => "read",
-            _ => "admin",
-        },
-    )
+    let scope = match op.kind.as_str() {
+        "login" | "logout" | "forget_credentials" => "login",
+        "media-writeback" => "media",
+        "message_recall" | wechat_store::MOMENT_COMMENT_KIND | wechat_store::MOMENT_POST_KIND => {
+            "send"
+        }
+        "sync" | "metadata" => "read",
+        _ if official_accounts::is_menu_click_operation(op) => "send",
+        _ => "admin",
+    };
+    c.require(Some(a), scope)
 }
 async fn operation(
     State(app): State<App>,
@@ -501,7 +526,7 @@ async fn operation(
         .or_else(|_| c.require(Some(&a), "media"))
         .or_else(|_| c.require(Some(&a), "send"))?;
     let op = app.core.store.operation(&a, &id)?;
-    require_operation_scope(&c, &a, &op.kind)?;
+    require_operation_scope(&c, &a, &op)?;
     checked::<contracts::NativeOperation>(serde_json::to_value(op).map_err(anyhow::Error::from)?)
 }
 async fn cancel(
@@ -514,7 +539,7 @@ async fn cancel(
         .or_else(|_| c.require(Some(&a), "media"))
         .or_else(|_| c.require(Some(&a), "send"))?;
     let current = app.core.store.operation(&a, &id)?;
-    require_operation_scope(&c, &a, &current.kind)?;
+    require_operation_scope(&c, &a, &current)?;
     checked::<contracts::NativeOperation>(
         serde_json::to_value(app.core.cancel_operation(&a, &id)?).map_err(anyhow::Error::from)?,
     )
@@ -606,7 +631,7 @@ struct PageQuery {
     /// Text to search for, up to 256 characters. The name `query` is accepted too.
     #[serde(alias = "query")]
     search: Option<String>,
-    /// Only list chats of this kind: `direct`, `group` or `system`.
+    /// Only list chats (or messages from chats) of this kind: `direct`, `group` or `system`.
     kind: Option<String>,
     /// Contact lists only: friend (default), non_contact, unknown, or all cached people.
     relation: Option<String>,
@@ -974,10 +999,15 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .merge(moments::routes())
         .merge(contact_remark_image::routes())
         .merge(own_profile::routes())
+        .merge(text_status::routes())
         .merge(article::routes())
         .merge(mini_programs::routes())
+        .merge(official_accounts::routes())
         .merge(contact_labels::routes())
         .merge(typing::routes())
+        .merge(unsafe_projections::routes())
+        .merge(unsafe_pushes::routes())
+        .merge(unsafe_rpc::routes())
         .merge(call_routes())
         .with_state(app.clone());
     // Resolve aliases before route matching so scope checks and vault AAD always
@@ -986,62 +1016,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .fallback_service(routes)
         .layer(middleware::from_fn_with_state(app, authorize))
 }
-pub fn read_token(path: &FsPath) -> Result<String> {
-    let file = wechat_platform::OpenOptions::new()
-        .read(true)
-        .custom_flags(wechat_platform::NOFOLLOW)
-        .open(path)
-        .context("cannot open API token file")?;
-    let meta = file.metadata().context("cannot read API token metadata")?;
-    if !meta.is_file() || !wechat_platform::private_file(&file)? || meta.len() > 1024 {
-        bail!("API token must be an owner-only regular file of at most 1024 bytes");
-    }
-    let mut token = String::new();
-    file.take(1025)
-        .read_to_string(&mut token)
-        .context("cannot read API token file")?;
-    if token.len() > 1024 {
-        bail!("API token file is too large");
-    }
-    let token = token.trim();
-    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        bail!("invalid API token file");
-    }
-    Ok(token.into())
-}
-/// A new random owner token: 32 bytes from the OS, as 64 hex characters.
-pub fn generate_token() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-pub fn provision_token(path: &FsPath, allow_create: bool) -> Result<String> {
-    if fs::symlink_metadata(path).is_ok() {
-        return read_token(path);
-    }
-    if !allow_create {
-        bail!("explicit API token file is missing");
-    }
-    let parent = path.parent().context("token file needs a parent")?;
-    wechat_store::private_dir(parent)?;
-    let token = generate_token();
-    match wechat_platform::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(mut file) => {
-            writeln!(file, "{token}")?;
-            file.sync_all()?;
-            wechat_platform::sync_dir(parent)?;
-            Ok(token)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_token(path),
-        Err(e) => Err(e).context("cannot provision API token"),
-    }
-}
+pub use tokens::{generate_token, provision_token, read_token};
 
 #[cfg(test)]
 mod tests {

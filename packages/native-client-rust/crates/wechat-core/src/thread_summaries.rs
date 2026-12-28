@@ -116,7 +116,14 @@ impl Core {
             .cloned()
             .collect();
         let mut avatar_members = reader.group_avatar_members(&rooms).unwrap_or_default();
-        let labels = reader.labels().unwrap_or_default();
+        let senders: std::collections::BTreeSet<_> = latest
+            .iter()
+            .flatten()
+            .filter_map(|(_, (sender, _))| sender.clone())
+            .filter(|sender| !sender.is_empty())
+            .collect();
+        let senders: Vec<_> = senders.into_iter().collect();
+        let saved_senders = reader.contacts_by_usernames(&senders).unwrap_or_default();
         for row in rows.iter_mut().filter(|r| r["deleted"] != true) {
             let Some(id) = row["id"].as_str().map(str::to_owned) else {
                 continue;
@@ -147,7 +154,7 @@ impl Core {
                             .iter()
                             .find(|m| m.username == sender)
                             .map(|m| m.label.clone())
-                            .or_else(|| labels.get(sender).cloned())
+                            .or_else(|| saved_senders.get(sender).map(|c| c.label.clone()))
                     });
                     match message {
                         Ok(message) => message_summary(&message, sender_name.as_deref()),
@@ -386,6 +393,23 @@ mod tests {
         ] {
             message["type"] = json!(kind);
             assert_eq!(message_summary(&message, None)["text"], expected);
+        }
+        message["type"] = json!(10000);
+        for expected in [
+            "\"Eve\" changed the group name to \"Sprint -> Q2\"",
+            "\"<Ada>\" changed the group name to \"Book <club>\"",
+            "You changed the group name to \"Sprint -> Q2\"",
+        ] {
+            message["body"] = json!(expected);
+            assert_eq!(message_summary(&message, None)["text"], expected);
+        }
+        for raw in [
+            "<sysmsg type=\"unknown\"><k>v</k></sysmsg>",
+            "You invited Ada <_wc_custom_link_ href=\"x\">Undo</_wc_custom_link_>",
+            "You recalled a message <a href=\"weixin://revoke_edit\">Edit</a>",
+        ] {
+            message["body"] = json!(raw);
+            assert_eq!(message_summary(&message, None)["text"], "System message");
         }
     }
 

@@ -6,13 +6,16 @@ import { ConversationAvatar, HubAvatar } from "./avatars.tsx";
 import {
   canCombineMessage,
   canForwardMessage,
+  canForwardTo,
   forwardAttemptKey,
   forwardMessagePreviewText,
   shouldResetForwardKey,
   waitForwardOperation,
   type ForwardAttempt,
 } from "./forward-helpers.ts";
+import { batchRecallDisabledReason, canBatchRecallSelection } from "./batch-recall-helpers.ts";
 import { canDownloadMessage } from "./download-helpers.ts";
+import { DisabledActionButton } from "./disabled-action-button.tsx";
 import { isShareableContact } from "./contact-card-helpers.ts";
 import { Icon } from "./ui.tsx";
 import { Dialog } from "./primitives/dialog.tsx";
@@ -26,17 +29,21 @@ export function ForwardSelectionBar({
   selectedMessages,
   forwardEnabled = true,
   downloadEnabled = false,
+  recallEnabled = false,
   onForwardSeparate,
   onForwardCombine,
   onDownload,
+  onBatchRecall,
   onCancel,
 }: {
   selectedMessages: NativeMessage[];
   forwardEnabled?: boolean;
   downloadEnabled?: boolean;
+  recallEnabled?: boolean;
   onForwardSeparate: () => void;
   onForwardCombine: () => void;
   onDownload?: () => void;
+  onBatchRecall?: () => void;
   onCancel: () => void;
 }) {
   const count = selectedMessages.length;
@@ -44,6 +51,8 @@ export function ForwardSelectionBar({
   const combinable = forwardable && selectedMessages.every(canCombineMessage);
   const hasNonCombinable = forwardable && !combinable;
   const downloadable = downloadEnabled && count > 0 && selectedMessages.every(canDownloadMessage);
+  const recallable = recallEnabled && canBatchRecallSelection(selectedMessages);
+  const recallHint = recallEnabled && !recallable ? batchRecallDisabledReason(selectedMessages) : null;
 
   return (
     <section className="forward-selection-bar" aria-label={t("forward.selectionBar")}>
@@ -75,6 +84,24 @@ export function ForwardSelectionBar({
             {t("download.download")}
           </button>
         )}
+        {recallEnabled &&
+          onBatchRecall &&
+          (recallable ? (
+            <button key="recall" type="button" className="recall-danger-btn" onClick={onBatchRecall}>
+              <Icon name="recall" />
+              {t("batchRecall.buttonCount", { count })}
+            </button>
+          ) : recallHint ? (
+            <DisabledActionButton key="recall" reason={recallHint} className="recall-danger-btn" side="top" align="end">
+              <Icon name="recall" />
+              {t("batchRecall.button")}
+            </DisabledActionButton>
+          ) : (
+            <button key="recall" type="button" className="recall-danger-btn" disabled>
+              <Icon name="recall" />
+              {t("batchRecall.button")}
+            </button>
+          ))}
         <button key="cancel" type="button" onClick={onCancel}>
           {t("contactsUi.cancel")}
         </button>
@@ -115,7 +142,9 @@ export function ForwardMessagesDialog({
   const allCombinable = useMemo(() => messages.length > 0 && messages.every(canCombineMessage), [messages]);
   const [mode, setMode] = useState<MessageForwardMode>(() => (initialMode === "combine" && allCombinable ? "combine" : "separate"));
   const [query, setQuery] = useState("");
-  const [selectedDest, setSelectedDest] = useState<string | null>(null);
+  const [chosenDest, setSelectedDest] = useState<string | null>(null);
+  // Switching to a combined forward drops a chat that does not take one.
+  const selectedDest = chosenDest && canForwardTo(chosenDest, mode, messages) ? chosenDest : null;
   const [title, setTitle] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -140,6 +169,7 @@ export function ForwardMessagesDialog({
     const recent: DestinationOption[] = [];
     for (const thread of snap.threads) {
       seen.add(thread.id);
+      if (!canForwardTo(thread.id, mode, messages)) continue;
       const label = resolveName(thread.id);
       if (q && !label.toLowerCase().includes(q) && !thread.id.toLowerCase().includes(q) && !(thread.displayName ?? "").toLowerCase().includes(q)) {
         continue;
@@ -157,7 +187,7 @@ export function ForwardMessagesDialog({
     for (const contact of snap.contacts) {
       if (seen.has(contact.id)) continue;
       if (ownUsername && contact.id === ownUsername) continue;
-      if (!isShareableContact(contact)) continue;
+      if (!isShareableContact(contact) || !canForwardTo(contact.id, mode, messages)) continue;
       const label = contact.displayName?.trim() || contact.nickname?.trim() || contact.id;
       if (
         q &&
@@ -176,7 +206,7 @@ export function ForwardMessagesDialog({
       });
     }
     return { recentOptions: recent, contactOptions: contacts };
-  }, [snap.threads, snap.contacts, snap.accounts, account, query, resolveName]);
+  }, [snap.threads, snap.contacts, snap.accounts, account, query, resolveName, mode, messages]);
 
   async function confirmForward() {
     if (!selectedDest || busy || messageIds.length === 0) return;

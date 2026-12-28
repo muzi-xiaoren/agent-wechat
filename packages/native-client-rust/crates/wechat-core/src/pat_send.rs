@@ -88,6 +88,7 @@ impl Core {
         if self.account_status(account)?["authenticated"] != true {
             bail!(codes::AUTH_REQUIRED);
         }
+        crate::runtime::clawbot_send::ensure_supported(request.thread_id(), false)?;
         // Finding the reference message reads the profile; keep it off the
         // async worker.
         let resolved = {
@@ -176,6 +177,7 @@ impl Core {
             accepted: reply.accepted,
             correlated,
             server_message_id: reply.server_message_id.clone(),
+            service_code: reply.service_code,
         })
     }
 

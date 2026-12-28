@@ -81,6 +81,27 @@ test("AttachmentTray hides Send as a set below 3 media items, enables it at 3+, 
   );
   assert.match(mixed, /Send as a set/);
   assert.match(mixed, /class="is-disabled"/);
+
+  const clawBotVideoOnly = renderToStaticMarkup(
+    createElement(AttachmentTray, {
+      draft: { files: [staged("1", "clip.mp4", "video")], quality: "normal", asSet: false },
+      remove: () => {},
+      quality: () => {},
+      allowOriginalVideo: false,
+    }),
+  );
+  assert.doesNotMatch(clawBotVideoOnly, /Original media quality/);
+
+  const clawBotMixed = renderToStaticMarkup(
+    createElement(AttachmentTray, {
+      draft: { files: [staged("1", "a.jpg", "image"), staged("2", "clip.mp4", "video")], quality: "original", asSet: false },
+      remove: () => {},
+      quality: () => {},
+      allowOriginalVideo: false,
+    }),
+  );
+  assert.match(clawBotMixed, /Original media quality/);
+  assert.doesNotMatch(clawBotMixed, /Include the unchanged video file/);
 });
 
 test("PendingBatchAttachment renders partial-failure collage with failed tile pills and Retry unsent action", () => {

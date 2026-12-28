@@ -7,10 +7,10 @@ import {
   type NativeGroup,
   type NativeEvent,
   type NativeMessage,
-  type NativePage,
   type NativeSendIntent,
   type NativeThread,
   type TextMentions,
+  type ThreadUnreadMark,
 } from "@agent-wechat/shared";
 import { allMentionProblem, canMentionAll, mentionOptions, type MentionToken } from "./mentions.ts";
 import type { BrowserCache } from "./browser-cache.ts";
@@ -22,6 +22,18 @@ import { canReply } from "./reply.ts";
 import { isMediaReply, pendingQuotePreview, quoteTargetMatches } from "./quote-preview.ts";
 import { buildQuoteSendReference, unwrapReplyDraft, type ReplyDraft } from "./selection-quote.ts";
 import { ContactQueries } from "./contact-queries.ts";
+import { compareMessages, mergeMessage, patchMessageInList, timestamp } from "./message-patch.ts";
+export { mergeMessage };
+import {
+  linkAbortSignals,
+  pause,
+  revealInSession,
+  type MessageRevealOutcome,
+  type OlderPageResult,
+  type RevealMatch,
+  type ThreadOpenResult,
+} from "./session-reveal.ts";
+export { pause, type MessageRevealOutcome };
 import {
   canDismissPendingSend,
   canRetryPendingSend,
@@ -35,8 +47,10 @@ import {
   type PendingSend,
 } from "./pending-send-state.ts";
 import { readableError } from "./readable-error.ts";
+import { ConversationSight } from "./conversation-sight.ts";
+import { inventory, isUnreadMarkUpdate, SessionRefreshCoordinator } from "./session-refresh.ts";
 
-export { readableError, type PendingSend };
+export { inventory, readableError, type PendingSend };
 
 export type Account = {
   id: string;
@@ -98,91 +112,6 @@ function isSignOut(event: NativeEvent): boolean {
       event.data.reason === "auth_required")
   );
 }
-function timestamp(value: string | null): number {
-  return value && /^\d+$/.test(value) ? Number(value) : Date.parse(value ?? "") || 0;
-}
-const NUMERIC_SERVER_ID = /^\d+$/;
-
-function compareNumericServerIds(a: string, b: string): number {
-  const left = a.replace(/^0+/, "") || "0";
-  const right = b.replace(/^0+/, "") || "0";
-  if (left.length !== right.length) return left.length - right.length;
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-const compareMessages = (a: NativeMessage, b: NativeMessage): number => {
-  const timeDiff = timestamp(a.createdAt) - timestamp(b.createdAt);
-  if (timeDiff !== 0) return timeDiff;
-  const aServer = a.serverId && NUMERIC_SERVER_ID.test(a.serverId) ? a.serverId : null;
-  const bServer = b.serverId && NUMERIC_SERVER_ID.test(b.serverId) ? b.serverId : null;
-  if (aServer && bServer) {
-    const serverDiff = compareNumericServerIds(aServer, bServer);
-    if (serverDiff !== 0) return serverDiff;
-  } else if (aServer || bServer) {
-    return aServer ? -1 : 1;
-  }
-  return a.id.localeCompare(b.id, undefined, { numeric: true });
-};
-export function mergeMessage(messages: NativeMessage[], message: NativeMessage): NativeMessage[] {
-  const recalled = new Set(
-    messages
-      .filter((item) => item.recall && item.accountId === message.accountId && item.threadId === message.threadId)
-      .map((item) => item.serverId)
-      .filter(Boolean),
-  );
-  if (message.recall) recalled.add(message.serverId ?? messages.find((item) => item.id === message.id)?.serverId ?? null);
-  return [
-    ...messages.filter((item) => item.id !== message.id && !(message.serverId && item.threadId === message.threadId && item.serverId === message.serverId)),
-    message,
-  ]
-    .map((item) =>
-      item.accountId === message.accountId && item.threadId === message.threadId && item.quote && recalled.has(item.quote.serverId)
-        ? {
-            ...item,
-            quote: {
-              serverId: item.quote.serverId,
-              type: item.quote.type,
-              state: "recalled",
-            },
-          }
-        : item,
-    )
-    .sort(compareMessages);
-}
-export function pause(milliseconds: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, milliseconds);
-    signal.addEventListener("abort", done, { once: true });
-  });
-}
-export async function inventory<T>(read: (cursor?: string) => Promise<NativePage<T>>): Promise<{ items: T[]; cursor: string }> {
-  const items = new Map<string, T>();
-  let next: string | undefined,
-    boundary = "0";
-  const seen = new Set<string>();
-  for (let pageNumber = 0; pageNumber < 500; pageNumber++) {
-    const page = await read(next);
-    if (!next) boundary = page.asOfEventCursor ?? "0";
-    for (const item of page.items) {
-      if (isNativeTombstone(item)) items.delete(item.id);
-      else items.set((item as { id: string }).id, item);
-    }
-    if (!page.nextCursor) return { items: [...items.values()], cursor: boundary };
-    if (seen.has(page.nextCursor)) throw new Error("Repeated inventory cursor");
-    seen.add(page.nextCursor);
-    next = page.nextCursor;
-  }
-  throw new Error("Inventory exceeds the supported view size");
-}
 
 /** Each account activation and thread selection fences every late response. */
 export class HubSession {
@@ -197,6 +126,8 @@ export class HubSession {
       this.eventListeners.delete(listener);
     };
   };
+  /** Whether the selected conversation is seen. `automatic` loads, which nobody asked for, mark it read only then. */
+  readonly sight = new ConversationSight();
   private eventGapListeners = new Set<(account: string) => void>();
   /** Refresh dependent views after rebuilding an expired event stream. */
   onEventGap = (listener: (account: string) => void): (() => void) => {
@@ -238,28 +169,12 @@ export class HubSession {
   };
   private generation = 0;
   private threadGeneration = 0;
+  private olderRequest = 0;
   private groupRequest = 0;
   private accountRequest = 0;
   private accountsCheckedAt = -Infinity;
-  private catalogRequest = 0;
-  private conversationRefresh?: {
-    account: string;
-    generation: number;
-    running: boolean;
-    again: boolean;
-    catalog: boolean;
-    groups: Set<string>;
-    promise: Promise<void>;
-  };
-  private detailsRequest = 0;
-  private threadRequests = new Map<string, number>();
+  private readonly refreshCoordinator: SessionRefreshCoordinator;
   private interactionReads = new Set<string>();
-  private catalogFlight: {
-    account: string;
-    generation: number;
-    request: number;
-    promise: Promise<void>;
-  } | null = null;
   private stream?: AbortController;
   private cursor = "0";
   private pending = new Map<string, PendingSend[]>();
@@ -267,6 +182,7 @@ export class HubSession {
   private sendRetryEpoch = new Map<string, number>();
   private histories = new HistoryCache();
   private historyLoaded = false;
+  private selectFlight?: { threadGeneration: number; promise: Promise<ThreadOpenResult> };
   private historySource = "";
   private historyValidatedAt?: number;
   private stopped = false;
@@ -278,6 +194,7 @@ export class HubSession {
   private replayReady = false;
   private readonly now: () => number;
   private historyRequest?: AbortController;
+  private revealAbort?: AbortController;
   readonly client: NativeWeChatClient;
   private receipts?: {
     read(account: string): PendingSend[];
@@ -298,6 +215,32 @@ export class HubSession {
     this.receipts = receipts;
     this.cache = cache;
     this.now = now;
+    this.refreshCoordinator = new SessionRefreshCoordinator({
+      isCurrent: (account, generation) => this.current(account, generation),
+      streamSignal: () => this.stream?.signal ?? new AbortController().signal,
+      selectedThread: () => this.value.selected,
+      currentThreads: () => this.value.threads,
+      fetchThreads: (account, cursor) => this.client.threads(account, { cursor, limit: 200 }),
+      publishThreads: (threads) => {
+        this.publish({ threads });
+        this.persist();
+      },
+      refreshSelectedGroup: (account, threadId, generation) => this.refreshGroup(account, threadId, generation, this.threadGeneration),
+      fetchContacts: (account, cursor, signal) => this.client.contacts(account, { cursor, limit: 200, relation: "all" }, signal),
+      fetchCapabilities: (account) => this.client.capabilities(account),
+      fetchAccountsIfStale: () => (this.now() - this.accountsCheckedAt < 5000 ? Promise.resolve({ items: this.value.accounts }) : this.client.accounts()),
+      captureCatalogPrivacy: (account) => this.contactQueries.captureCatalog(account),
+      applyCatalog: (account, generation, contacts, capabilities, accounts, applyPrivacy) => {
+        this.acceptAccounts(accounts.filter((item) => typeof item.id === "string") as Account[]);
+        if (!this.current(account, generation)) return;
+        this.publish({
+          contacts: contacts.map(({ privacy, privacyVersion, privacyPending, ...contact }) => contact),
+          capabilities,
+        });
+        applyPrivacy(contacts);
+        this.persist();
+      },
+    });
     if (initialAccounts) {
       this.value.accounts = initialAccounts;
       this.accountsCheckedAt = this.now();
@@ -391,8 +334,13 @@ export class HubSession {
     this.activationRequest++;
     this.generation++;
     this.threadGeneration++;
+    this.olderRequest++;
+    this.refreshCoordinator.reset();
     this.stream?.abort();
     this.historyRequest?.abort();
+    this.revealAbort?.abort();
+    this.revealAbort = undefined;
+    this.selectFlight = undefined;
     this.contactQueries.reset(null);
     this.publish(initial());
     this.stopped = true;
@@ -419,9 +367,13 @@ export class HubSession {
     if (this.value.account !== account) return;
     this.generation++;
     this.threadGeneration++;
-    this.catalogRequest++;
+    this.olderRequest++;
+    this.refreshCoordinator.reset();
     this.stream?.abort();
     this.historyRequest?.abort();
+    this.revealAbort?.abort();
+    this.revealAbort = undefined;
+    this.selectFlight = undefined;
     this.historyLoaded = false;
     this.historySource = "";
     this.historyValidatedAt = undefined;
@@ -452,10 +404,14 @@ export class HubSession {
     this.replayReady = false;
     this.historyValidatedAt = undefined;
     this.stream?.abort();
+    this.historyRequest?.abort();
+    this.revealAbort?.abort();
+    this.revealAbort = undefined;
+    this.selectFlight = undefined;
     const generation = ++this.generation;
     this.contactQueries.reset(account);
     this.threadGeneration++;
-    this.catalogRequest++;
+    this.refreshCoordinator.reset();
     this.cursor = "0";
     const sends = this.pending.get(account) ?? this.receipts?.read(account) ?? [];
     this.publish({
@@ -553,7 +509,7 @@ export class HubSession {
       const previous = preferred && this.value.threads.some((thread) => thread.id === preferred) ? preferred : this.cache?.view(account).thread;
       const firstActive = this.value.threads.find((thread) => thread.folded !== true)?.id ?? this.value.threads[0]?.id;
       const target = previous && this.value.threads.some((thread) => thread.id === previous) ? previous : firstActive;
-      if (target) await this.select(target);
+      if (target) await this.select(target, false, { automatic: true });
       else this.publish({ loading: false });
     } catch (error) {
       if (this.current(account, generation)) this.publish({ error: readableError(error), loading: false });
@@ -562,7 +518,7 @@ export class HubSession {
       this.restoring = false;
       this.persist();
       void this.watch(account, generation, controller.signal);
-      void this.loadCatalog(account, generation).catch(() => {});
+      void this.refreshCoordinator.scheduleCatalog(account, generation, "background").catch(() => {});
       for (const send of this.value.sends) if (shouldCheckPendingSendOnActivate(send)) void this.checkSend(send.key);
     }
   }
@@ -574,7 +530,7 @@ export class HubSession {
     this.reconcileFlight = (async () => {
       if (this.value.connected) {
         const selected = this.value.selected;
-        if (selected && !this.fresh(this.histories.get(account, selected))) await this.select(selected, true);
+        if (selected && !this.revealAbort && !this.fresh(this.histories.get(account, selected))) await this.select(selected, true, { automatic: true });
         return;
       }
       await this.accounts();
@@ -582,7 +538,7 @@ export class HubSession {
       const boundary = await this.refresh(account, generation, false);
       if (!this.current(account, generation)) return;
       if (BigInt(this.cursor) > BigInt(boundary)) await this.recover(account, generation);
-      else if (this.value.selected) await this.select(this.value.selected, true);
+      else if (this.value.selected && !this.revealAbort) await this.select(this.value.selected, true, { automatic: true });
     })()
       .catch(() => {})
       .finally(() => {
@@ -594,9 +550,12 @@ export class HubSession {
     const at = history?.validatedAt;
     return at !== undefined && Number.isFinite(at) && this.now() >= at && this.now() - at < HISTORY_TTL_MS;
   }
-  async select(threadId: string, force = false): Promise<void> {
+  async select(threadId: string, force = false, options?: { automatic?: boolean }): Promise<void> {
+    await this.openThread(threadId, force, options);
+  }
+  private openThread(threadId: string, force = false, options?: { automatic?: boolean }): Promise<ThreadOpenResult> {
     const account = this.value.account;
-    if (!account) return;
+    if (!account) return Promise.resolve("cancelled");
     this.remember();
     const cached = this.histories.get(account, threadId);
     this.historyRequest?.abort();
@@ -610,6 +569,7 @@ export class HubSession {
     const previousGroup = this.value.selected === threadId ? this.value.selectedGroup : (cached?.group ?? null);
     const generation = this.generation,
       selected = ++this.threadGeneration;
+    this.olderRequest++;
     const current = () => this.current(account, generation) && selected === this.threadGeneration;
     this.publish({
       selected: threadId,
@@ -620,106 +580,116 @@ export class HubSession {
       opening: true,
       error: null,
     });
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const baseline = attempt === 0 ? (cached?.messages ?? []) : this.value.messages;
-        // Reuse a reconciled list entry only while its history is still fresh.
-        const listed = this.value.threads.find((thread) => thread.id === threadId);
-        const readBoundary =
-          attempt === 0 && !force && listed && ((cached && this.value.connected && this.fresh(cached)) || (fromDisk && this.replayReady))
-            ? listed
-            : await this.refreshThread(account, threadId, generation, request.signal);
-        if (!current()) return;
-        if (
-          attempt === 0 &&
-          cached &&
-          (!fromDisk || this.replayReady) &&
-          !force &&
-          (this.value.connected || (fromDisk && this.replayReady)) &&
-          this.fresh(cached) &&
-          readBoundary.lastMessage !== undefined &&
-          (readBoundary.lastMessage?.id ?? null) === (cached.messages.at(-1)?.id ?? null) &&
-          threadBadgeCount(readBoundary) === 0
-        ) {
-          this.historyLoaded = true;
+    let settled = false;
+    const promise: Promise<ThreadOpenResult> = (async () => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const baseline = attempt === 0 ? (cached?.messages ?? []) : this.value.messages;
+          // Reuse a reconciled list entry only while its history is still fresh.
+          const listed = this.value.threads.find((thread) => thread.id === threadId);
+          const readBoundary =
+            attempt === 0 && !force && listed && ((cached && this.value.connected && this.fresh(cached)) || (fromDisk && this.replayReady))
+              ? listed
+              : await this.refreshThread(account, threadId, generation, request.signal);
+          if (!current()) return "cancelled";
+          if (
+            attempt === 0 &&
+            cached &&
+            (!fromDisk || this.replayReady) &&
+            !force &&
+            (this.value.connected || (fromDisk && this.replayReady)) &&
+            this.fresh(cached) &&
+            readBoundary.lastMessage !== undefined &&
+            (readBoundary.lastMessage?.id ?? null) === (cached.messages.at(-1)?.id ?? null) &&
+            threadBadgeCount(readBoundary) === 0
+          ) {
+            this.historyLoaded = true;
+            this.restored.delete(restoredKey);
+            this.publish({ messages: cached.messages, loading: false });
+            return "loaded"; // Replay maintains this cache only until its history TTL expires.
+          }
+          const validatedAt = this.now();
+          const page = await this.client.messages(account, threadId, { limit: 40 }, request.signal);
+          if (!current()) return "cancelled";
+          const latest = (page.items.filter((item) => !isNativeTombstone(item)) as NativeMessage[]).reduce(mergeMessage, []);
+          // Preserve older loaded pages, replace the current server range, and apply
+          // only events received after this request on top of its snapshot.
+          const older =
+            page.nextCursor && latest.length && this.historySource === page.sourceGeneration
+              ? baseline.filter((item) => compareMessages(item, latest[0]) < 0)
+              : [];
+          const arrivals = this.value.messages.filter((item) => !baseline.includes(item));
+          const removed = new Set(page.items.filter(isNativeTombstone).map((item) => item.id));
+          const messages = arrivals.reduce(mergeMessage, latest.reduce(mergeMessage, older)).filter((item) => !removed.has(item.id));
+          const sameSource = Boolean(this.historySource) && this.historySource === page.sourceGeneration;
           this.restored.delete(restoredKey);
-          this.publish({ messages: cached.messages, loading: false });
-          return; // Replay maintains this cache only until its history TTL expires.
-        }
-        const validatedAt = this.now();
-        const page = await this.client.messages(
-          account,
-          threadId,
-          {
-            limit: 40,
-          },
-          request.signal,
-        );
-        if (!current()) return;
-        const latest = (page.items.filter((item) => !isNativeTombstone(item)) as NativeMessage[]).reduce(mergeMessage, []);
-        // Preserve older loaded pages, replace the current server range, and apply
-        // only events received after this request on top of its snapshot.
-        const older =
-          page.nextCursor && latest.length && this.historySource === page.sourceGeneration
-            ? baseline.filter((item) => compareMessages(item, latest[0]) < 0)
-            : [];
-        const arrivals = this.value.messages.filter((item) => !baseline.includes(item));
-        const removed = new Set(page.items.filter(isNativeTombstone).map((item) => item.id));
-        const messages = arrivals.reduce(mergeMessage, latest.reduce(mergeMessage, older)).filter((item) => !removed.has(item.id));
-        const sameSource = this.historySource === page.sourceGeneration;
-        this.restored.delete(restoredKey);
-        this.historyLoaded = true;
-        this.historySource = page.sourceGeneration;
-        this.historyValidatedAt = validatedAt;
-        this.publish({
-          messages,
-
-          nextMessages: page.nextCursor && sameSource ? this.value.nextMessages : page.nextCursor,
-          loading: false,
-        });
-        this.remember();
-        if (threadBadgeCount(readBoundary) <= 0) return;
-        try {
-          await this.client.markRead(account, threadId, readBoundary.readStateVersion);
-          if (this.current(account, generation)) await this.refreshThread(account, threadId, generation);
-          return;
-        } catch (error) {
-          if (!current()) return;
-          // A conflict admits no read. Reload both version and history once;
-          // never clear unseen messages by retrying only with a newer version.
-          if (error instanceof NativeApiError && error.code === "read_state_conflict" && attempt === 0) continue;
+          this.historyLoaded = true;
+          this.historySource = page.sourceGeneration;
+          this.historyValidatedAt = validatedAt;
           this.publish({
-            error: t("session.couldnTClearUnreadStatus", { name: readableError(error) }),
+            messages,
+            nextMessages: page.nextCursor && sameSource ? this.value.nextMessages : page.nextCursor,
+            loading: false,
           });
-          return;
+          this.remember();
+          if (threadBadgeCount(readBoundary) <= 0 || (options?.automatic && readBoundary.markedUnread === true)) return "loaded";
+          if (this.sight.leavesUnread(threadId, options?.automatic)) return "loaded";
+          try {
+            await this.client.markRead(account, threadId, readBoundary.readStateVersion);
+            if (this.current(account, generation)) await this.refreshThread(account, threadId, generation);
+            return "loaded";
+          } catch (error) {
+            if (!current()) return "cancelled";
+            // A conflict admits no read. Reload both version and history once;
+            // never clear unseen messages by retrying only with a newer version.
+            if (error instanceof NativeApiError && error.code === "read_state_conflict" && attempt === 0) continue;
+            this.publish({
+              error: t("session.couldnTClearUnreadStatus", { name: readableError(error) }),
+            });
+            return "loaded";
+          }
+        }
+        return "loaded";
+      } catch (error) {
+        if (!current()) return "cancelled";
+        this.publish({ error: readableError(error), loading: false });
+        return "failed";
+      } finally {
+        settled = true;
+        if (this.selectFlight?.threadGeneration === selected) this.selectFlight = undefined;
+        if (current()) {
+          this.publish({ opening: false });
+          if (threadId.endsWith("@chatroom")) void this.refreshGroup(account, threadId, generation, selected).catch(() => {});
         }
       }
-    } catch (error) {
-      if (current()) this.publish({ error: readableError(error), loading: false });
-    } finally {
-      if (current()) {
-        this.publish({ opening: false });
-        if (threadId.endsWith("@chatroom")) void this.refreshGroup(account, threadId, generation, selected).catch(() => {});
-      }
-    }
+    })();
+    this.selectFlight = settled ? undefined : { threadGeneration: selected, promise };
+    return promise;
   }
   async older(): Promise<void> {
+    await this.loadOlderPage();
+  }
+  private async loadOlderPage(signal?: AbortSignal, allowExpiredRecovery = true): Promise<OlderPageResult> {
     const { account, selected, nextMessages } = this.value,
       generation = this.generation,
       threadGeneration = this.threadGeneration;
-    if (!account || !selected || !nextMessages || this.value.loading) return;
+    if (signal?.aborted) return { kind: "cancelled" };
+    if (!account || !selected || !nextMessages || this.value.loading) return { kind: "skipped" };
+    const olderId = ++this.olderRequest;
     this.publish({ loading: true });
+    const linked = linkAbortSignals(this.historyRequest?.signal, signal);
+    const onCallerAbort = () => {
+      if (this.olderRequest === olderId && this.current(account, generation) && threadGeneration === this.threadGeneration) {
+        this.olderRequest++;
+        this.publish({ loading: false });
+      }
+    };
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
     try {
-      const page = await this.client.messages(
-        account,
-        selected,
-        {
-          cursor: nextMessages,
-          limit: 100,
-        },
-        this.historyRequest?.signal,
-      );
-      if (!this.current(account, generation) || threadGeneration !== this.threadGeneration) return;
+      const page = await this.client.messages(account, selected, { cursor: nextMessages, limit: 100 }, linked.signal);
+      if (this.olderRequest !== olderId || !this.current(account, generation) || threadGeneration !== this.threadGeneration) {
+        return signal?.aborted ? { kind: "cancelled" } : { kind: "reloaded" };
+      }
       const messages = this.value.messages.reduce(
         mergeMessage,
         (page.items.filter((item) => !isNativeTombstone(item)) as NativeMessage[]).reduce(mergeMessage, []),
@@ -727,56 +697,99 @@ export class HubSession {
       this.publish({ messages, nextMessages: page.nextCursor, loading: false });
       this.historySource = page.sourceGeneration;
       this.remember();
+      return { kind: "loaded" };
     } catch (error) {
-      if (this.current(account, generation) && threadGeneration === this.threadGeneration)
-        if (error instanceof NativeApiError && error.code === "pagination_cursor_expired") {
-          this.histories.clear(account);
-          await this.select(selected);
-        } else this.publish({ loading: false, error: readableError(error) });
+      if (this.olderRequest !== olderId || !this.current(account, generation) || threadGeneration !== this.threadGeneration) {
+        return signal?.aborted ? { kind: "cancelled" } : { kind: "reloaded" };
+      }
+      if (signal?.aborted) {
+        this.publish({ loading: false });
+        return { kind: "cancelled" };
+      }
+      if (allowExpiredRecovery && error instanceof NativeApiError && error.code === "pagination_cursor_expired") {
+        this.histories.clear(account);
+        this.historyLoaded = false;
+        this.historySource = "";
+        this.historyValidatedAt = undefined;
+        const promise = this.openThread(selected, true, { automatic: true });
+        const expectedGen = this.threadGeneration;
+        const result = await promise;
+        if (!this.current(account, generation) || this.threadGeneration !== expectedGen) return { kind: "reloaded" };
+        if (result === "loaded") return { kind: "cursor_expired_reloaded", threadGeneration: expectedGen };
+        return result === "failed" ? { kind: "failed", threadGeneration: expectedGen } : { kind: "reloaded" };
+      }
+      this.publish({ loading: false, error: readableError(error) });
+      return { kind: "failed" };
+    } finally {
+      signal?.removeEventListener("abort", onCallerAbort);
+      linked.cleanup();
     }
   }
-  async revealMessage(id: string, signal: AbortSignal): Promise<boolean> {
+  private revealWhere(
+    match: (messages: NativeMessage[], account: string, selected: string) => RevealMatch,
+    signal: AbortSignal,
+    maxPages?: number,
+  ): Promise<MessageRevealOutcome> {
+    if (signal.aborted) return Promise.resolve({ status: "cancelled" });
     const { account, selected } = this.value;
-    const generation = this.generation,
-      threadGeneration = this.threadGeneration;
-    const current = () => !signal.aborted && !!account && this.current(account, generation) && threadGeneration === this.threadGeneration;
-    while (current()) {
-      if (this.value.messages.some((message) => message.id === id && message.accountId === account && message.threadId === selected)) return true;
-      if (this.value.loading) {
-        await pause(50, signal);
-        continue;
-      }
-      const cursor = this.value.nextMessages;
-      if (!cursor) return false;
-      await this.older();
-      if (this.value.nextMessages === cursor) return false;
-    }
-    return false;
+    if (!account || !selected) return Promise.resolve({ status: "cancelled" });
+    this.revealAbort?.abort();
+    const controller = new AbortController();
+    this.revealAbort = controller;
+    const linked = linkAbortSignals(controller.signal, signal);
+    const generation = this.generation;
+    return revealInSession(
+      {
+        account,
+        selected,
+        isAccountCurrent: () => this.current(account, generation),
+        threadGeneration: () => this.threadGeneration,
+        messages: () => this.value.messages,
+        loading: () => this.value.loading,
+        hasUsableHistory: () => this.historyLoaded,
+        nextCursor: () => this.value.nextMessages,
+        activeOpenFlight: () => this.selectFlight,
+        openCurrentThread: () => ({ promise: this.openThread(selected, false), threadGeneration: this.threadGeneration }),
+        loadOlderPage: (stepSignal, allowExpiredRecovery) => this.loadOlderPage(stepSignal, allowExpiredRecovery),
+      },
+      match,
+      linked.signal,
+      maxPages,
+    ).finally(() => {
+      linked.cleanup();
+      if (this.revealAbort === controller) this.revealAbort = undefined;
+    });
   }
-  async revealQuote(parent: NativeMessage, signal: AbortSignal): Promise<NativeMessage | undefined> {
+  revealMessage(id: string, signal: AbortSignal): Promise<MessageRevealOutcome> {
+    return this.revealWhere((messages, account, selected) => {
+      const found = messages.find((m) => m.id === id && m.accountId === account && m.threadId === selected);
+      return found ? { status: "found", message: found } : null;
+    }, signal);
+  }
+  revealMessageByServerId(serverId: string, signal: AbortSignal, maxPages?: number): Promise<MessageRevealOutcome> {
+    if (!serverId) return Promise.resolve({ status: "not_found" });
+    return this.revealWhere(
+      (messages, account, selected) => {
+        const found = messages.find((m) => m.serverId === serverId && m.accountId === account && m.threadId === selected);
+        return found ? { status: "found", message: found } : null;
+      },
+      signal,
+      maxPages,
+    );
+  }
+  revealQuote(parent: NativeMessage, signal: AbortSignal): Promise<MessageRevealOutcome> {
     const { account, selected } = this.value;
-    const generation = this.generation,
-      threadGeneration = this.threadGeneration;
-    if (!parent.quote || parent.accountId !== account || parent.threadId !== selected) return;
-    const current = () => !signal.aborted && !!account && this.current(account, generation) && threadGeneration === this.threadGeneration;
-    while (current()) {
-      const matches = this.value.messages.filter((message) => quoteTargetMatches(parent, message));
-      if (matches.length) return matches.length === 1 ? matches[0] : undefined;
-      if (this.value.loading) {
-        await pause(50, signal);
-        continue;
-      }
-      const cursor = this.value.nextMessages;
-      if (!cursor) return;
-      await this.older();
-      if (this.value.nextMessages === cursor) return;
-    }
+    if (!parent.quote) return Promise.resolve({ status: "not_found" });
+    if (parent.accountId !== account || parent.threadId !== selected) return Promise.resolve({ status: "cancelled" });
+    return this.revealWhere((messages) => {
+      const matches = messages.filter((message) => quoteTargetMatches(parent, message));
+      if (matches.length === 1) return { status: "found", message: matches[0] };
+      if (matches.length > 1) return { status: "not_found" };
+      return null;
+    }, signal);
   }
   private async refreshThread(account: string, threadId: string, generation: number, signal?: AbortSignal): Promise<NativeThread> {
-    const key = JSON.stringify([account, threadId]);
-    const inventoryVersion = this.catalogRequest;
-    const request = (this.threadRequests.get(key) ?? 0) + 1;
-    this.threadRequests.set(key, request);
+    const token = this.refreshCoordinator.beginPointRead(account, threadId);
     let thread: NativeThread;
     try {
       thread = await this.client.thread(account, threadId, signal);
@@ -794,10 +807,12 @@ export class HubSession {
         history: {},
       };
     }
-    if (this.current(account, generation) && inventoryVersion === this.catalogRequest && this.threadRequests.get(key) === request) {
+    if (this.current(account, generation) && this.refreshCoordinator.claimPointReadPublish(token)) {
       const found = this.value.threads.some((item) => item.id === threadId);
       this.publish({
-        threads: found ? this.value.threads.map((item) => (item.id === threadId ? { ...item, ...thread } : item)) : [thread, ...this.value.threads],
+        threads: found
+          ? this.value.threads.map((item) => (item.id === threadId ? this.refreshCoordinator.mergePointReadThread(token, item, thread) : item))
+          : [thread, ...this.value.threads],
       });
     }
     return thread;
@@ -828,7 +843,21 @@ export class HubSession {
     if (!account) throw new Error("Select a conversation first.");
     const thread = await this.refreshThread(account, threadId, generation);
     const result = await this.client.markRead(account, threadId, thread.readStateVersion);
-    if (this.current(account, generation)) await this.refreshThread(account, threadId, generation);
+    if (this.current(account, generation)) {
+      await this.refreshThread(account, threadId, generation);
+      if (this.current(account, generation)) this.persist();
+    }
+    return result;
+  }
+  async markUnread(threadId: string): Promise<ThreadUnreadMark> {
+    const account = this.value.account,
+      generation = this.generation;
+    if (!account) throw new Error("Select a conversation first.");
+    const result = await this.client.markUnread(account, threadId);
+    if (this.current(account, generation)) {
+      await this.refreshThread(account, threadId, generation);
+      if (this.current(account, generation)) this.persist();
+    }
     return result;
   }
   async readOnInteraction(account: string, threadId: string): Promise<void> {
@@ -859,50 +888,17 @@ export class HubSession {
     }
   }
   private loadCatalog(account: string, generation: number): Promise<void> {
-    if (this.catalogFlight?.account === account && this.catalogFlight.generation === generation && this.catalogFlight.request === this.detailsRequest)
-      return this.catalogFlight.promise;
-    const request = ++this.detailsRequest;
-    const applyPrivacy = this.contactQueries.captureCatalog(account);
-    const promise = (async () => {
-      const [contacts, capabilities, accounts] = await Promise.all([
-        inventory((cursor) => this.client.contacts(account, { cursor, limit: 200, relation: "all" })),
-        this.client.capabilities(account),
-        this.now() - this.accountsCheckedAt < 5000 ? Promise.resolve({ items: this.value.accounts }) : this.client.accounts(),
-      ]);
-      if (this.current(account, generation) && request === this.detailsRequest) {
-        this.acceptAccounts(accounts.items.filter((item) => typeof item.id === "string") as Account[]);
-        if (!this.current(account, generation)) return;
-        this.publish({
-          contacts: contacts.items.map(({ privacy, privacyVersion, privacyPending, ...contact }) => contact),
-          capabilities,
-        });
-        applyPrivacy(contacts.items);
-        this.persist();
-      }
-    })().finally(() => {
-      if (this.catalogFlight?.promise === promise) this.catalogFlight = null;
-    });
-    this.catalogFlight = { account, generation, request, promise };
-    return promise;
+    return this.refreshCoordinator.scheduleCatalog(account, generation, "explicit");
   }
   async refresh(account = this.value.account, generation = this.generation, catalog = true): Promise<string> {
     if (!account) return "0";
     if (catalog && this.current(account, generation) && this.value.selected?.endsWith("@chatroom")) this.invalidateAllMentionPermission();
-    const request = ++this.catalogRequest;
-    const revisions = new Map(this.threadRequests);
-    const threads = await inventory((cursor) => this.client.threads(account, { cursor, limit: 200 }));
-    if (this.current(account, generation) && request === this.catalogRequest) {
-      // A point read begun during this inventory may carry a newer setting.
-      // Restart at page one instead of splicing it into an older page order.
-      if (threads.items.some((thread) => revisions.get(JSON.stringify([account, thread.id])) !== this.threadRequests.get(JSON.stringify([account, thread.id]))))
-        return this.refresh(account, generation, catalog);
-      this.publish({ threads: threads.items });
-      this.persist();
-    }
+    const threads = await this.refreshCoordinator.refreshThreads(account, generation);
     if (catalog && this.current(account, generation)) {
+      const selected = this.value.selected;
       await Promise.all([
         this.loadCatalog(account, generation),
-        this.value.selected?.endsWith("@chatroom") ? this.refreshGroup(account, this.value.selected, generation, this.threadGeneration).catch(() => {}) : null,
+        selected?.endsWith("@chatroom") ? this.refreshGroup(account, selected, generation, this.threadGeneration).catch(() => {}) : null,
       ]);
     }
     return threads.cursor;
@@ -912,51 +908,36 @@ export class HubSession {
     const generation = this.generation;
     if (!account || !this.current(account, generation)) return Promise.resolve();
     if (this.value.selected?.endsWith("@chatroom") && (catalog || group === this.value.selected)) this.invalidateAllMentionPermission();
-    // Invalidate older inventories and point reads immediately, before the timer.
-    this.catalogRequest++;
-    const previous = this.conversationRefresh;
-    if (previous?.account === account && previous.generation === generation) {
-      previous.again ||= previous.running;
-      previous.catalog ||= catalog;
-      if (group) previous.groups.add(group);
-      return previous.promise;
-    }
-    const work = {
-      account,
-      generation,
-      running: false,
-      again: false,
-      catalog,
-      groups: new Set(group ? [group] : []),
-      promise: Promise.resolve(),
-    };
-    this.conversationRefresh = work;
-    work.promise = (async () => {
-      await pause(50, this.stream?.signal ?? new AbortController().signal);
-      do {
-        if (!this.current(account, generation)) return;
-        work.again = false;
-        work.running = true;
-        const withCatalog = work.catalog;
-        work.catalog = false;
-        const groups = [...work.groups];
-        work.groups.clear();
-        const before = this.catalogRequest;
-        await this.refresh(account, generation, withCatalog);
-        if (!this.current(account, generation)) return;
-        if (this.catalogRequest !== before + 1) work.again = true;
-        if (!withCatalog && groups.includes(this.value.selected ?? ""))
-          await this.refreshGroup(account, this.value.selected!, generation, this.threadGeneration).catch(() => {});
-      } while (work.again || work.catalog || work.groups.size);
-      this.persist();
-    })().finally(() => {
-      if (this.conversationRefresh === work) this.conversationRefresh = undefined;
-    });
-    return work.promise;
+    const threads = this.refreshCoordinator.scheduleThreads(account, generation, catalog, group);
+    if (!catalog) return threads;
+    const contacts = this.refreshCoordinator.scheduleCatalog(account, generation, "debounced");
+    return Promise.all([threads, contacts]).then(() => {});
   }
   async refreshMessage(account: string, messageId: string): Promise<void> {
     if (this.value.account !== account) return;
     await this.canonical(account, messageId, this.generation);
+  }
+  /** Apply a confirmed local field update (such as a saved transcript or translation) to a message in memory and cache. */
+  patchMessage(account: string, messageId: string, patch: (message: NativeMessage) => NativeMessage): void {
+    let patchedSelected = false;
+    if (this.value.account === account) {
+      const next = patchMessageInList(this.value.messages, account, messageId, patch);
+      if (next) {
+        patchedSelected = true;
+        this.publish({ messages: next });
+        this.remember();
+      }
+    }
+    let patchedBackground = false;
+    for (const [thread, history] of this.histories.export(account)) {
+      if (patchedSelected && thread === this.value.selected) continue;
+      const next = patchMessageInList(history.messages, account, messageId, patch);
+      if (next) {
+        this.histories.set(account, thread, { ...history, messages: next });
+        patchedBackground = true;
+      }
+    }
+    if (patchedBackground && this.value.account === account) this.persist();
   }
   /**
    * Loads a message sent from here, so its pending copy can go. Rejects while the
@@ -1030,20 +1011,22 @@ export class HubSession {
   }
   private updatePreview(message: NativeMessage): void {
     const senderName = this.value.contacts.find((item) => item.id === message.senderId)?.displayName ?? null;
-    this.publish({
-      threads: this.value.threads.map((thread) => {
-        if (thread.id !== message.threadId) return thread;
-        const last = thread.lastMessage;
-        if (
-          last &&
-          last.id !== message.id &&
-          (timestamp(last.createdAt) > timestamp(message.createdAt) ||
-            (timestamp(last.createdAt) === timestamp(message.createdAt) && last.id.localeCompare(message.id, undefined, { numeric: true }) >= 0))
-        )
-          return thread;
-        return { ...thread, lastMessage: messageSummary(message, senderName) };
-      }),
+    let updated = false;
+    const threads = this.value.threads.map((thread) => {
+      if (thread.id !== message.threadId) return thread;
+      const last = thread.lastMessage;
+      if (
+        last &&
+        last.id !== message.id &&
+        (timestamp(last.createdAt) > timestamp(message.createdAt) ||
+          (timestamp(last.createdAt) === timestamp(message.createdAt) && last.id.localeCompare(message.id, undefined, { numeric: true }) >= 0))
+      )
+        return thread;
+      updated = true;
+      return { ...thread, lastMessage: messageSummary(message, senderName) };
     });
+    if (updated && this.value.account) this.refreshCoordinator.markPreviewUpdated(this.value.account, message.threadId);
+    this.publish({ threads });
   }
   private async acceptReceipt(intent: NativeSendIntent, account: string, generation: number, key?: string): Promise<void> {
     if (!this.current(account, generation) || intent.accountId !== account) return;
@@ -1103,7 +1086,6 @@ export class HubSession {
       isEventKind(event, "contacts.labels.updated");
     if (contactsMayHaveChanged && !this.contactQueries.denied(account)) {
       this.contactQueries.invalidateAccount(account);
-      this.detailsRequest++;
     }
     if (event.kind === "account.settings_updated") for (const listener of this.settingsListeners) listener(account);
     if (event.kind === "message.recalled" && typeof event.data.messageId === "string") this.invalidateMedia(account, event.data.messageId);
@@ -1127,6 +1109,8 @@ export class HubSession {
     } else if (event.kind === "thread.read-state") {
       if (typeof event.data.threadId === "string") await this.refreshThread(account, event.data.threadId, generation);
       else await this.refresh(account, generation, false);
+    } else if (isUnreadMarkUpdate(event)) {
+      await this.refreshThread(account, event.data.threadId, generation);
     } else if (["thread.updated", "group.updated"].includes(event.kind)) {
       await this.refreshConversations(
         account,
@@ -1162,7 +1146,7 @@ export class HubSession {
     if (!this.current(account, generation)) return;
     this.historyLoaded = false;
     const selected = this.value.selected;
-    if (selected) await this.select(selected);
+    if (selected) await this.select(selected, false, { automatic: true });
     if (this.current(account, generation)) {
       this.cursor = boundary;
       for (const listener of this.eventGapListeners) {
@@ -1190,9 +1174,11 @@ export class HubSession {
           },
         })) {
           if (signal.aborted || !this.current(account, generation)) return;
+          const unreadMarkUpdate = isUnreadMarkUpdate(event);
           const metadataOnly =
-            ["thread.updated", "group.updated"].includes(event.kind) ||
-            isContactListChange(event) ||
+            (["thread.updated", "group.updated"].includes(event.kind) && !unreadMarkUpdate) ||
+            event.kind === "contact.updated" ||
+            isEventKind(event, "contacts.labels.updated") ||
             (event.kind === "metadata.changed" && event.data.kind !== "avatar");
           const applied = this.consume(event, account, generation);
           if (metadataOnly) {
@@ -1205,7 +1191,10 @@ export class HubSession {
           if (this.current(account, generation)) {
             this.cursor = event.cursor;
             if (metadataOnly) continue;
-            if (["message.committed", "message.updated", "message.recalled", "group.updated", "metadata.changed", "thread.read-state"].includes(event.kind))
+            if (
+              ["message.committed", "message.updated", "message.recalled", "group.updated", "metadata.changed", "thread.read-state"].includes(event.kind) ||
+              unreadMarkUpdate
+            )
               this.persist();
             else void this.cache?.checkpoint(account, this.cursor);
           }

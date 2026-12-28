@@ -70,8 +70,22 @@ payloads! {
     "MomentQuery" => crate::moments::MomentQuery,
     "MomentMediaQuery" => crate::moments::MomentMediaQuery,
     "MomentPage" => wechat_core::MomentPage,
+    "MessageArticleQuery" => crate::article::MessageArticleQuery,
     "MessageArticle" => wechat_core::MessageArticle,
     "MiniProgram" => wechat_core::MiniProgram,
+    "OfficialAccountsQuery" => wechat_core::OfficialAccountsQuery,
+    "OfficialAccountList" => wechat_core::OfficialAccountList,
+    "OfficialAccount" => wechat_core::OfficialAccount,
+    "OfficialAccountFeedQuery" => wechat_core::OfficialAccountFeedQuery,
+    "OfficialAccountFeed" => wechat_core::OfficialAccountFeed,
+    "OfficialAccountSearchRequest" => wechat_core::OfficialAccountSearchRequest,
+    "OfficialAccountSearchResult" => wechat_core::OfficialAccountSearchResult,
+    "FollowOfficialAccountRequest" => wechat_core::FollowOfficialAccountRequest,
+    "OfficialAccountStarRequest" => wechat_core::OfficialAccountStarRequest,
+    "OfficialAccountMenu" => wechat_core::OfficialAccountMenu,
+    "OfficialAccountMenuClickRequest" => wechat_core::OfficialAccountMenuClickRequest,
+    "OfficialAccountNoticeTemplate" => wechat_core::OfficialAccountNoticeTemplate,
+    "OfficialAccountNotices" => wechat_core::OfficialAccountNotices,
     "ArticleUnavailableReason" => wechat_core::ArticleUnavailableReason,
     "Moment" => wechat_core::Moment,
     "MomentNoticesQuery" => crate::moments::MomentNoticesQuery,
@@ -91,6 +105,23 @@ payloads! {
     "OwnQrCodeQuery" => crate::own_profile::OwnQrCodeQuery,
     "OwnProfileView" => wechat_core::OwnProfileView,
     "OwnProfilePatchInput" => wechat_core::OwnProfilePatchInput,
+    "SetOwnTextStatusInput" => wechat_core::SetOwnTextStatusInput,
+    "OwnTextStatus" => wechat_core::OwnTextStatus,
+    "OwnTextStatusView" => wechat_core::OwnTextStatusView,
+    "OwnTextStatusClearResult" => wechat_core::OwnTextStatusClearResult,
+    "TextStatusIconCatalog" => wechat_core::TextStatusIconCatalog,
+    "UnsafeMessageRawResponse" => wechat_core::UnsafeMessageRawResponse,
+    "UnsafePushAckRequest" => wechat_core::UnsafePushAckRequest,
+    "UnsafePushAckResponse" => wechat_core::UnsafePushAckResponse,
+    "UnsafePushDetailResponse" => wechat_core::UnsafePushDetailResponse,
+    "UnsafePushListQuery" => wechat_core::UnsafePushListQuery,
+    "UnsafePushListResponse" => wechat_core::UnsafePushListResponse,
+    "UnsafePushStreamEvent" => wechat_core::UnsafePushStreamEvent,
+    "UnsafeRpcRequest" => wechat_core::UnsafeRpcRequest,
+    "UnsafeRpcResponse" => wechat_core::UnsafeRpcResponse,
+    "UnsafeMessageProjectionRequest" => wechat_core::UnsafeMessageProjectionRequest,
+    "UnsafeMessageProjectionResponse" => wechat_core::UnsafeMessageProjectionResponse,
+    "UnsafeMessageProjectionUndoResponse" => wechat_core::UnsafeMessageProjectionUndoResponse,
     "CustomSticker" => wechat_core::CustomSticker,
     "CustomStickerList" => wechat_core::CustomStickerList,
     "StickerPreparationRequest" => wechat_core::StickerPreparationRequest,
@@ -256,6 +287,7 @@ fn scope_attribute(scope: &Scope) -> String {
         Scope::None => "scope none".into(),
         Scope::Owner => "scope owner token".into(),
         Scope::One(scope) => format!("scope {scope}"),
+        Scope::Unsafe(scope) => format!("opt-in, unsafe, scope {scope} (refuses owner and admin)"),
         Scope::All(scopes) => format!("scope {}", scopes.join(" and ")),
         Scope::Depends { .. } => "scope varies".into(),
     }
@@ -427,7 +459,10 @@ fn param_doc(path: &str, name: &str) -> String {
                 "moments" => "Moments post ID, an unsigned 64-bit number in decimal.",
                 "favorites" => "Favorite ID, from the Favorites list.",
                 "favorite-tags" => "Favorites tag ID, from the tag list.",
+                "official-accounts" => "Official Account username (for example `gh_...` or a verified service ID).",
                 "message-reminders" => "Reminder ID, from the reminder list.",
+                "pushes" => "Unrecognized push ID, from `GET /unsafe/pushes` or the push stream.",
+                "projections" => "Unsafe local projection ID (`uproj_...`), from `POST /unsafe/projections/messages`.",
                 other => panic!("describe the {{id}} parameter after /{other}/"),
             }
         }
@@ -565,6 +600,7 @@ fn operation(components: &Components, route: &Route) -> Value {
         Scope::None => (json!([]), None),
         Scope::Owner => (json!([{"bearer": ["owner"]}]), None),
         Scope::One(scope) => (json!([{"bearer": [scope]}]), None),
+        Scope::Unsafe(scope) => (json!([{"bearer": [scope]}]), None),
         Scope::All(scopes) => (json!([{"bearer": scopes}]), None),
         Scope::Depends { roles, note } => (json!([{"bearer": roles}]), Some(*note)),
     };
@@ -592,6 +628,11 @@ fn operation(components: &Components, route: &Route) -> Value {
     if let Some(note) = note {
         operation["description"] = json!(format!("Scope: {note}"));
         operation["x-agent-wechat-scope"] = json!("depends on the request");
+    }
+    if matches!(route.scope, Scope::Unsafe(_)) {
+        operation["x-agent-wechat-unsafe"] = json!(true);
+        operation["x-agent-wechat-scope"] =
+            json!("exact scope only (owner token and admin refused; requires allowUnsafeProtocol)");
     }
     if let Some(body) = request_body(components, route) {
         operation["requestBody"] = body;
@@ -648,6 +689,10 @@ const TAGS: &[(&str, &str)] = &[
         "A Mini Program's public information and its package.",
     ),
     (
+        "official-accounts",
+        "Followed Official Accounts, their profile attributes and aggregated article pushes.",
+    ),
+    (
         "moments",
         "Moments: the feed, albums, posts, their photos and videos, notices, likes and comments.",
     ),
@@ -660,6 +705,10 @@ const TAGS: &[(&str, &str)] = &[
     (
         "tokens",
         "API tokens, which only the owner token can manage.",
+    ),
+    (
+        "unsafe",
+        "Opt-in unsupported advanced routes (disabled by default; require allowUnsafeProtocol = true and dedicated unsafe-* scopes; refuse the owner token and admin).",
     ),
 ];
 
@@ -696,6 +745,7 @@ fn openapi() -> Value {
                     "code": {"type": "string", "description": "A stable, machine-readable error code."},
                     "reason": {"type": "string", "description": "Optional machine-readable factual reason narrowing `code`, such as an `ArticleUnavailableReason` for `article_unavailable`."},
                     "upstreamStatus": {"type": "integer", "minimum": 100, "maximum": 599, "description": "Optional upstream HTTP status code when the failure was a non-success HTTP response (set for `article_unavailable` with `reason: \"http_status\"`)."},
+                    "serviceCode": {"type": "integer", "description": "Optional integer service/envelope code returned by WeChat (set for `unsafe_rpc_envelope_rejected`)."},
                     "pin": {"allOf": [{"$ref": "#/components/schemas/GroupPin"}], "description": "For `group_pin_limit_reached`: the pin that would be replaced."},
                 },
             }},

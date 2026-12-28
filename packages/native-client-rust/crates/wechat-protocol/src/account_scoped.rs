@@ -503,6 +503,18 @@ impl AsyncAccountRequest {
         /// List the message reminders that haven't fired yet.
         message_reminders() -> Vec<crate::message_reminders::PendingMessageReminder>);
     scoped!(
+        /// Fetch active TextStatus icons (`textstatusgeticonconfig`, CGI 4255).
+        fetch_text_status_icons(active_at: Option<u32>) -> crate::text_status::TextStatusIconCatalog);
+    scoped!(
+        /// Fetch recent own TextStatus records (`textstatusgetselfhistories`, CGI 4245).
+        fetch_text_status_histories(limit: u32) -> Vec<crate::text_status::TextStatusEntry>);
+    scoped!(
+        /// Publish or update the account's own 24-hour status (`modtextstatus`, CGI 5293).
+        publish_text_status(input: &crate::text_status::PublishTextStatusInput) -> crate::text_status::TextStatusEntry);
+    scoped!(
+        /// End the currently active 24-hour status (`textstatusdeleteselfhistory`, CGI 5967).
+        clear_text_status(status_id: &str) -> ());
+    scoped!(
         /// Translate texts to another language.
         translate_texts(items: &[crate::msg_translate::TranslateTextInput], target_lang: &str) -> crate::msg_translate::TranslateReply);
     scoped!(
@@ -520,6 +532,16 @@ impl AsyncAccountRequest {
     scoped!(
         /// Sync per-contact typing tickets (`bypinfosynctypingcontactticket`, CGI 17849).
         sync_typing_tickets(synckey: u64, scene: u32) -> crate::typing::TypingTicketSyncReply);
+    scoped!(
+        /// Read the ClawBot page after `position` (CGI 3673, `bypsync`).
+        clawbot_sync(position: &[u8]) -> crate::clawbot::ClawBotSyncPage);
+    scoped!(
+        /// Tell the account's other devices a ClawBot chat was read, once.
+        notify_clawbot_read(notification: &crate::SessionReadNotification) -> crate::SessionReadReply);
+    scoped!(
+        /// Tell the account's other devices a ClawBot chat was marked unread,
+        /// or that its mark was taken away, once.
+        notify_clawbot_mark(notification: &crate::SessionMarkNotification) -> crate::SessionReadReply);
     scoped!(
         /// Tell the server a conversation was read.
         notify_read_session(request: &crate::SessionReadNotification) -> crate::SessionReadReply);
@@ -665,6 +687,23 @@ impl AsyncAccountRequest {
             .await
     }
 
+    /// Send one message to a ClawBot chat with a final check right before
+    /// transport handoff.
+    pub async fn send_clawbot_guarded<F>(
+        &mut self,
+        destination: &str,
+        client_id: &str,
+        message: crate::clawbot::ClawBotMessage,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .send_clawbot_guarded(destination, client_id, message, before_submit)
+            .await
+    }
+
     /// Submit one contact-card message (`Type` 42, 66, or 67) with a final check
     /// right before transport handoff.
     pub async fn send_contact_card_guarded<F>(
@@ -727,6 +766,21 @@ impl AsyncAccountRequest {
     {
         self.client
             .send_app_msg_guarded_impl(params, before_submit)
+            .await
+    }
+
+    /// Execute one raw authenticated short-link request with a final check right before
+    /// transport handoff.
+    pub async fn raw_authenticated_rpc_guarded<F>(
+        &mut self,
+        request: crate::RawRpcRequest,
+        before_submit: F,
+    ) -> Result<crate::RawRpcReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .raw_authenticated_rpc_guarded_impl(request, before_submit)
             .await
     }
 
@@ -809,4 +863,13 @@ impl AsyncAccountRequest {
     scoped!(
         /// Ask where to download the whole package of a Mini Program's released version.
         mini_program_package_link(app_id: &str, version: u32, md5: &str) -> crate::miniprogram::MiniProgramPackageLink);
+    scoped!(
+        /// Fetch an Official Account's public attributes (`bizattrsync`).
+        sync_official_account_attributes(username: &str, last_attr_version: &[u8]) -> crate::official_accounts::BizAttrSyncReply);
+    scoped!(
+        /// Trigger a custom menu click button on an Official Account (`clickcommand`, CGI 359).
+        click_official_account_menu(username: &str, button_id: u32, key: &str) -> ());
+    scoped!(
+        /// Query read-only subscribe-message notification settings for an Official Account (`subscribemsg`, CGI 2920).
+        official_account_notices(username: &str, action: crate::official_accounts::SubscribeMsgReadAction) -> crate::official_accounts::SubscribeMsgReply);
 }

@@ -29,7 +29,7 @@ struct MessageShard<'a> {
 /// SQL for a row's order key. In one chat it is the row's sort sequence, or
 /// its time in milliseconds when it has none; across chats it is its time.
 /// [`position`] computes the same key from a decoded row.
-pub(super) fn order_sql(in_chat: bool, table: &crate::TableSchema) -> &'static str {
+pub(crate) fn order_sql(in_chat: bool, table: &crate::TableSchema) -> &'static str {
     if !in_chat {
         "create_time"
     } else if table.columns.iter().any(|c| c.name == "sort_seq") {
@@ -92,7 +92,7 @@ fn group_tail(items: &[Message], n: usize) -> usize {
         .count()
 }
 
-fn table_peer(hashes: &BTreeMap<String, Vec<String>>, table: &str) -> Option<String> {
+pub(crate) fn table_peer(hashes: &BTreeMap<String, Vec<String>>, table: &str) -> Option<String> {
     hashes
         .get(&table[4..].to_ascii_lowercase())
         .filter(|v| v.len() == 1)
@@ -372,9 +372,16 @@ impl ProfileReader {
         chat: Option<&str>,
         shards: &[MessageShard<'_>],
     ) -> Result<BTreeMap<String, Vec<String>>> {
+        if let Some(chat) = chat {
+            let mut hashes = BTreeMap::new();
+            hashes.insert(
+                format!("{:x}", Md5::digest(chat.as_bytes())),
+                vec![chat.to_owned()],
+            );
+            return Ok(hashes);
+        }
         let mut names: BTreeSet<String> = self.labels()?.into_keys().collect();
         names.extend(shards.iter().flat_map(|s| s.names.values().cloned()));
-        names.extend(chat.map(str::to_owned));
         let mut hashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for name in names {
             hashes

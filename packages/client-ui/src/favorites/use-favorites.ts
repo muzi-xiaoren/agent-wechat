@@ -11,13 +11,16 @@ import {
   type FavoriteTag,
   type FavoriteTagName,
   type FavoriteTagsChange,
+  type FavoriteType,
   type FavoriteUsage,
 } from "@agent-wechat/shared";
 import type { Connection } from "../connection.ts";
 import { nextCursorGuard } from "../infinite-scroll-state.ts";
 import { readableError } from "../session.ts";
-import { apiTypeForFilter, shouldRefreshAfterFavoritesSync, type FavoriteFilterId } from "./favorites-helpers.ts";
-import { DetailRequestTracker, FAVORITES_PAGE_LIMIT, fetchFavoritePages, removeFavoriteDetail } from "./favorites-state.ts";
+import { apiStarredForFilter, apiTypeForFilter, shouldRefreshAfterFavoritesSync, type FavoriteFilterId } from "./favorites-helpers.ts";
+import { DetailRequestTracker, FAVORITES_PAGE_LIMIT, fetchFavoritePages, fetchUntitledFavoriteDetails, removeFavoriteDetail } from "./favorites-state.ts";
+
+const SIDEBAR_PREFETCH_TYPES: ReadonlySet<FavoriteType> = new Set<FavoriteType>(["note"]);
 
 /**
  * Plain-text WeChat notes carry no `<title>` or `<desc>` on their `<favitem>` root, so
@@ -33,18 +36,11 @@ async function prefetchUntitledNotes(
   isCurrent: () => boolean,
   onLoaded: (loaded: Favorite[]) => void,
 ): Promise<void> {
-  const pending = pageItems.filter(
-    (item) => item.type === "note" && item.status === "complete" && !item.title && !item.description && knownDetails[item.id]?.updatedAt !== item.updatedAt,
-  );
-  if (pending.length === 0) return;
-  const loaded: Favorite[] = [];
-  for (let index = 0; index < pending.length; index += 6) {
-    if (!isCurrent()) return;
-    const batch = await Promise.all(pending.slice(index, index + 6).map((item) => client.favorite(account, item.id).catch(() => null)));
-    for (const detail of batch) {
-      if (detail) loaded.push(detail);
-    }
-  }
+  const loaded = await fetchUntitledFavoriteDetails(client, account, pageItems, {
+    knownDetails,
+    isStale: () => !isCurrent(),
+    types: SIDEBAR_PREFETCH_TYPES,
+  });
   if (loaded.length > 0 && isCurrent()) onLoaded(loaded);
 }
 
@@ -62,7 +58,6 @@ export type FavoritesState = {
   securityCheckRequired: boolean;
   filter: FavoriteFilterId;
   selectedTagId: number | null;
-  searchQuery: string;
   detailsById: Record<number, Favorite>;
   activeDetail: Favorite | null;
   detailLoading: boolean;
@@ -71,7 +66,6 @@ export type FavoritesState = {
   clearNotice: () => void;
   setFilter: (filter: FavoriteFilterId) => void;
   setSelectedTagId: (tagId: number | null) => void;
-  setSearchQuery: (query: string) => void;
   refresh: () => Promise<void>;
   loadMore: () => Promise<void>;
   retry: () => void;
@@ -81,6 +75,7 @@ export type FavoritesState = {
   editFavoriteNote: (favoriteId: number, input: string | FavoriteNoteInput) => Promise<FavoriteNoteChange>;
   deleteFavorite: (favoriteId: number) => Promise<FavoriteChange>;
   updateItemTags: (favoriteId: number, change: { addTags?: FavoriteTagName[]; removeTags?: FavoriteTagName[] }) => Promise<FavoriteTagsChange>;
+  setFavoriteStarred: (favoriteId: number, starred: boolean) => Promise<FavoriteTagsChange>;
   renameTag: (tagId: number, name: string) => Promise<FavoriteChange>;
   deleteTag: (tagId: number) => Promise<FavoriteChange>;
 };
@@ -110,7 +105,6 @@ export function useFavorites({
   const [securityCheckRequired, setSecurityCheckRequired] = useState(false);
   const [filter, setFilter] = useState<FavoriteFilterId>("all");
   const [selectedTagId, setSelectedTagId] = useState<number | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
   const [detailsById, setDetailsById] = useState<Record<number, Favorite>>({});
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -171,7 +165,6 @@ export function useFavorites({
     setSecurityCheckRequired(false);
     setFilter("all");
     setSelectedTagId(null);
-    setSearchQuery("");
     setDetailsById({});
     setDetailLoading(false);
     setDetailError(null);
@@ -222,6 +215,7 @@ export function useFavorites({
         const result = await fetchFavoritePages(session.client, targetAccount, {
           type: apiTypeForFilter(targetFilter),
           tag: targetTagId ?? undefined,
+          starred: apiStarredForFilter(targetFilter),
           pages: pagesToFetch,
           limit: FAVORITES_PAGE_LIMIT,
           isStale: () => generation !== generationRef.current || request !== listRequestRef.current,
@@ -360,6 +354,7 @@ export function useFavorites({
       const page = await session.client.favorites(account, {
         type: apiTypeForFilter(filter),
         tag: selectedTagId ?? undefined,
+        starred: apiStarredForFilter(filter),
         cursor,
         limit: FAVORITES_PAGE_LIMIT,
       });
@@ -568,6 +563,25 @@ export function useFavorites({
     [account, session.client, fetchDetail, fetchTags, fetchList],
   );
 
+  const setFavoriteStarred = useCallback(
+    async (favoriteId: number, starred: boolean) => {
+      if (!account) throw new NativeApiError(409, "auth_required");
+      setNotice(null);
+      const generation = generationRef.current;
+      const result = await session.client.setFavoriteStarred(account, favoriteId, starred);
+      if (generation === generationRef.current && result.starred !== undefined) {
+        const nextStarred = result.starred;
+        setItems((current) => current.map((item) => (item.id === favoriteId ? { ...item, starred: nextStarred } : item)));
+        setDetailsById((current) => {
+          const existing = current[favoriteId];
+          return existing ? { ...current, [favoriteId]: { ...existing, starred: nextStarred } } : current;
+        });
+      }
+      return result;
+    },
+    [account, session.client],
+  );
+
   const renameTag = useCallback(
     async (tagId: number, name: string) => {
       if (!account) throw new NativeApiError(409, "auth_required");
@@ -620,7 +634,6 @@ export function useFavorites({
     securityCheckRequired,
     filter,
     selectedTagId,
-    searchQuery,
     detailsById,
     activeDetail: selectedId != null ? (detailsById[selectedId] ?? null) : null,
     detailLoading,
@@ -629,7 +642,6 @@ export function useFavorites({
     clearNotice,
     setFilter,
     setSelectedTagId,
-    setSearchQuery,
     refresh,
     loadMore,
     retry,
@@ -639,6 +651,7 @@ export function useFavorites({
     editFavoriteNote,
     deleteFavorite,
     updateItemTags,
+    setFavoriteStarred,
     renameTag,
     deleteTag,
   };

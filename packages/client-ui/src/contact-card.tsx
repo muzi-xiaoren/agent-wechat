@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import type { NativeOperation } from "@agent-wechat/shared";
 import { Share2, Star } from "lucide-react";
 import type { Connection } from "./connection.ts";
 import { currentLanguage, t } from "./i18n.ts";
@@ -29,6 +30,7 @@ export function ContactCard({
   selection,
   close,
   changed,
+  onSendOperation,
   open,
   remove,
   review,
@@ -40,13 +42,14 @@ export function ContactCard({
   selection: RequestSelection;
   close: () => void;
   changed: () => void;
+  onSendOperation?: (operation: Pick<NativeOperation, "id" | "state">) => void;
   open?: (id: string) => void;
   remove?: (contact: { id: string; displayName: string }) => void;
   review: (selection: RequestSelection) => void;
   onShareCard?: (target: ShareCardTarget) => void;
   onFlushRef?: (flush: () => void) => void;
 }) {
-  const state = useContactCardState({ connection, account, selection, changed, review });
+  const state = useContactCardState({ connection, account, selection, changed, onSendOperation, review });
   const { editor, receipt, removal, request, discovery, card, cardSummary, cardIsSelf, cardRecipientRef, friendId, contact } = state;
   const moreMenuRef = useRef<HTMLDetailsElement>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -261,33 +264,21 @@ export function ContactCard({
       )}
 
       <ContactMarksSection
+        connection={connection}
+        account={account}
+        friendId={friendId}
+        contactName={state.name}
         isFriend={!!friendId}
         isWeCom={state.wecomContact}
         removal={!!removal}
-        denied={editor.denied}
-        hasSnapshot={!!editor.snapshot}
-        hasPrivacy={!!editor.snapshot?.privacy || editor.privacyEdited}
         showPrivacy={showPrivacy}
-        loading={editor.loading}
-        waiting={editor.waiting}
-        readError={editor.readError}
-        locked={editor.locked}
         privacyLocked={friendId ? editor.locked : state.locked || state.permissionDenied}
-        remarkInput={editor.remarkInput}
-        remarkValue={editor.remarkValue}
-        remarkTooLong={editor.remarkTooLong}
-        remarkDetail={editor.detail("remark")}
-        remarkStatus={statusFor("remark")}
-        onRemarkChange={editor.setRemark}
-        onRemarkBlur={editor.leaveRemark}
+        editor={editor}
+        changed={changed}
         privacy={state.privacy}
         privacyStatus={friendId ? statusFor("privacy") : null}
-        privacyDetail={editor.detail("privacy")}
         onPrivacyChange={friendId ? editor.setPrivacy : state.setInitialPrivacy}
-        blocked={editor.blocked}
         blockStatus={statusFor("block")}
-        blockDetail={editor.detail("block")}
-        onBlockChange={editor.setBlocked}
       />
 
       {request && request.history.length > 0 && (

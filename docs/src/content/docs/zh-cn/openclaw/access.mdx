@@ -1,7 +1,7 @@
 ---
 title: 智能体回复谁
 description: 选择哪些私聊和群聊消息可以传给你的智能体。
-sourceHash: "0c40f70bab0c"
+sourceHash: "8accf7d639c3"
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -71,6 +71,7 @@ Gateway 重新启动后，智能体会补上错过的消息：
 - **查找 ID：** 用 `wx contacts find NAME` 查找联系人，用 `wx chats find NAME` 查找群聊。群聊 ID 以 `@chatroom` 结尾。你自己的 ID 是你发送的消息上的 `senderId`。
 - **@ 提醒指微信中真正的 @ 提醒**，对象是你的账号或群里的所有人。手动输入纯文本“@yourname”不算。参见[发送和接收 @ 提醒](/use/groups/#mention-group-members)。
 - **群聊上下文**的条数由 `messages.groupChat.historyLimit` 设置（默认 50，最大 200，设为 0 则关闭）。上下文只包含智能体可以回复的人发送的消息，不包含你自己发送的消息。
+- **ClawBot 聊天**（`@weclaw`）永远不会得到回复，以免双方不断互相回复。
 - **被撤回的消息**会从上下文中移除，即使智能体从未回复过它们。
 - **先检查发送者，再处理媒体。** 来自被忽略消息的附件不会被下载或转写。参见[语音消息和媒体](/openclaw/media/)。
 </Aside>

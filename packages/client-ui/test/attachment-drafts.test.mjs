@@ -225,6 +225,29 @@ test("Send as a set requires 3+ photos/videos, disables when other files are sta
   });
 });
 
+test("sendAttachmentBatch sends videos at normal quality to ClawBot chats while keeping original images", async () => {
+  const sent = [];
+  const outbox = {
+    async send(thread, file, kind, quality) {
+      sent.push({ thread, name: file.name, kind, quality });
+      return { status: "submitted" };
+    },
+  };
+  await sendAttachmentBatch(outbox, {
+    thread: "bot@weclaw",
+    quality: "original",
+    asSet: false,
+    files: [
+      { file: new File(["img"], "photo.jpg", { type: "image/jpeg" }), kind: "image" },
+      { file: new File(["vid"], "clip.mp4", { type: "video/mp4" }), kind: "video" },
+    ],
+  });
+  assert.deepEqual(sent, [
+    { thread: "bot@weclaw", name: "photo.jpg", kind: "image", quality: "original" },
+    { thread: "bot@weclaw", name: "clip.mp4", kind: "video", quality: "normal" },
+  ]);
+});
+
 test("sendAttachmentBatch attaches quote only to the first media item or to a media_batch set", async (t) => {
   const drafts = new AttachmentDrafts();
   const quote = { messageId: "msg-1", serverId: "9000000000000000101" };

@@ -481,6 +481,7 @@ fn image_content_type(bytes: &[u8]) -> &'static str {
 #[derive(Default)]
 pub(crate) struct ProjectionTestHooks {
     state: Arc<std::sync::Mutex<ProjectionHookState>>,
+    pub(crate) batch_resend: crate::media::batch::resend::ResendTestHooks,
 }
 
 #[cfg(test)]
@@ -530,6 +531,9 @@ struct ProjectionHookState {
         std::collections::HashMap<(String, usize), tokio::sync::oneshot::Sender<()>>,
     active_workers: std::collections::HashMap<String, usize>,
     worker_idle: std::collections::HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>,
+    before_native_account: Option<Box<dyn FnOnce() + Send>>,
+    after_native_account: Option<Box<dyn FnOnce() + Send>>,
+    fail_next_source_write: Option<std::io::ErrorKind>,
 }
 
 #[cfg(test)]
@@ -633,6 +637,36 @@ impl ProjectionTestHooks {
             rx
         };
         let _ = rx.await;
+    }
+
+    pub(crate) fn on_next_before_native_account(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().before_native_account = Some(Box::new(hook));
+    }
+
+    pub(crate) fn on_next_after_native_account(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().after_native_account = Some(Box::new(hook));
+    }
+
+    pub(crate) fn fire_before_native_account(&self) {
+        let hook = self.state.lock().unwrap().before_native_account.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn fire_after_native_account(&self) {
+        let hook = self.state.lock().unwrap().after_native_account.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn fail_next_source_write(&self, kind: std::io::ErrorKind) {
+        self.state.lock().unwrap().fail_next_source_write = Some(kind);
+    }
+
+    pub(crate) fn take_source_write_error(&self) -> Option<std::io::ErrorKind> {
+        self.state.lock().unwrap().fail_next_source_write.take()
     }
 }
 

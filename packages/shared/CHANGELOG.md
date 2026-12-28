@@ -1,5 +1,45 @@
 # @agent-wechat/shared
 
+## 3.15.0
+
+### Minor Changes
+
+- [#1558](https://github.com/thisnick/agent-wechat/pull/1558) [`714a209`](https://github.com/thisnick/agent-wechat/commit/714a209080b98a31c356ae414fdbfe1e90d975b5) Thanks [@thisnick](https://github.com/thisnick)! - Show WeChat ClawBot chats (`*@weclaw`) and send them text, images, videos (normal quality), files up to 25 MB and voice notes (contributed by @zzojin). Texts, images, videos and files can be forwarded to them one by one, and the chats can be read, marked unread, pinned and muted. Desktop notifications cover them too and show the text of the message. Other kinds of message (including quotes, combined forwards, media sets, files over 25 MB and original-quality video) are refused with `clawbot_send_unsupported`, and OpenClaw agents never answer a ClawBot. In every chat, sending a text over 64 KiB now says that it is too long.
+
+  `wechat-protocol` adds the `clawbot` module, the ClawBot methods of `NativeClient` and `AsyncAccountRequest`, `Service::ClawBot`, `push::CLAWBOT_NOTICE`, `push::CLAWBOT_CONTACT_NOTICE`, and the `MediaQuality::Voice` variant, and marks `MediaQuality` as `#[non_exhaustive]`. Code that matches `MediaQuality` exhaustively needs an arm for `MediaQuality::Voice` and a wildcard arm.
+
+## 3.14.0
+
+### Minor Changes
+
+- [#1511](https://github.com/thisnick/agent-wechat/pull/1511) [`c1676fb`](https://github.com/thisnick/agent-wechat/commit/c1676fb5a3ce03c35c8570f3d10b0a5d6ed2e555) Thanks [@thisnick](https://github.com/thisnick)! - Add desktop UI support for group pinned messages (dismissible top strip, Conversation details Pinned messages list, Pin/Unpin in the message menu with confirmation and 5-pin replace-earliest prompt) and group administration (Owner/Admin member badges, Join approval toggle/status, and the owner-only Administrators dialog). Also promote the message overflow menu to the browser top layer with viewport-aware upward flipping so it is never covered by the composer on the last message or in a short window.
+
+- [#1515](https://github.com/thisnick/agent-wechat/pull/1515) [`752c5a4`](https://github.com/thisnick/agent-wechat/commit/752c5a45577e880bbb3d171cb8091f438720e67c) Thanks [@thisnick](https://github.com/thisnick)! - Expose read-only Mini Program card (`49/33` and `49/36`) link details in an optional `miniProgram` object (`appId`, `appUsername`, `pagePath`, and `hasShareToken`) on single-message reads (`GET /v1/accounts/{account}/messages/{id}` and `wx messages get`) without returning raw share tokens. `summary` stays identical between list and single-message reads, and `miniProgram` is omitted from message and chat lists, search, exports, events, quoted/combined cards, and OpenClaw inbound model text.
+
+- [#1516](https://github.com/thisnick/agent-wechat/pull/1516) [`3ae5f83`](https://github.com/thisnick/agent-wechat/commit/3ae5f834f043be82cfa783463374a8e453f9c482) Thanks [@thisnick](https://github.com/thisnick)! - Add desktop UI support for pinning your own Moments posts to the top of your album (overflow menu action, `Pinned` pill, pinned-first ordering in Feed view, dedicated Pinned section in Grid view, and read-only pinned display on friend albums) and starring Favorites (detail topbar `Star`/`Starred` toggle with honest unknown state, sidebar star indicator, and a **Starred** filter pill backed by a new `GET /v1/accounts/{account}/favorites?starred=true|false` query parameter, `wx favorites list --starred` CLI flag, and `favorites(..., { starred })` SDK option).
+
+- [#1490](https://github.com/thisnick/agent-wechat/pull/1490) [`c0f8c70`](https://github.com/thisnick/agent-wechat/commit/c0f8c7097f61dda255105064a946cf1d40686db3) Thanks [@thisnick](https://github.com/thisnick)! - Add support for viewing, setting, clearing, and listing active icons for your own 24-hour WeChat personal status across `wechat-protocol`, the daemon HTTP API (`/v1/accounts/{account}/profile/status` and `/icons`), `wx me status`, the TypeScript SDK, and the Me Hub UI with explicit visibility selection and audience preview (building on `#1457` by `@teest114514`).
+
+- [#1533](https://github.com/thisnick/agent-wechat/pull/1533) [`ddda582`](https://github.com/thisnick/agent-wechat/commit/ddda582c6aa30b28e3150501138909c8eca1152b) Thanks [@thisnick](https://github.com/thisnick)! - Add the opt-in `unsafe-save` scope, local message projection and undo routes (`POST /v1/accounts/{account}/unsafe/projections/messages`, `DELETE /v1/accounts/{account}/unsafe/projections/{id}`), and hidden `wx unsafe project message|undo` CLI commands.
+
+  Projected messages are written to the exclusively owned official profile with body-free sidecar provenance (`origin: "unsafe_local"`, `unread: false`, zero sync cursor changes, zero downloads or network calls, ignored by OpenClaw), exclude call records and VoIP XML, can be undone per row before real sync arrives (undo never recalls on WeChat), and are automatically superseded whenever authoritative real sync delivers the same `(threadId, serverId)`—even on differing body, type, or time. Undo active projections before downgrading to an older release or resetting `agent/control.sqlite`; without the sidecar provenance record, a later real sync message for the same `(threadId, serverId)` can stall sync with an identity/sender conflict (same creation time, different body/type) or be skipped as already present (different creation time).
+
+- [#1529](https://github.com/thisnick/agent-wechat/pull/1529) [`4c09360`](https://github.com/thisnick/agent-wechat/commit/4c093606dd68521b86640f9cc21dd339bc7a9e33) Thanks [@thisnick](https://github.com/thisnick)! - Add the opt-in `unsafe-read` scope, the dedicated one-way SSE stream (`GET /v1/accounts/{account}/unsafe/pushes/stream`), push inbox listing/detail/ack routes, raw saved non-call message reading (`GET /v1/accounts/{account}/unsafe/messages/{id}/raw`), and hidden `wx unsafe pushes` / `wx unsafe message-raw` CLI commands (including the direct no-shell external handler runner `wx unsafe pushes listen`).
+
+  Raw unrecognized pushes stay sealed in the sidecar (`agent/control.sqlite`) and are never written to the official profile; audio and video call signaling is excluded. User handlers only observe pushes `agent-wechat` does not handle and can never replace, delay, or veto built-in processing—when a future release learns to handle a push or card subtype, built-in processing takes over automatically and that push will no longer reach user handlers.
+
+- [#1524](https://github.com/thisnick/agent-wechat/pull/1524) [`b918f78`](https://github.com/thisnick/agent-wechat/commit/b918f784f5a31ac4325c92d056279b2e2f566234) Thanks [@thisnick](https://github.com/thisnick)! - Add the opt-in `allowUnsafeProtocol` server configuration switch, the dedicated `unsafe-rpc` token scope (which refuses the owner token and `admin` directly as an accident guard), the hidden `POST /v1/accounts/{account}/unsafe/rpc` route and `wx unsafe rpc` CLI command for raw authenticated short-link requests with body-free idempotency receipts and zero body logging, simulator support, and an OpenClaw gateway facade block on `/unsafe/*`.
+
+  Rollback note: earlier releases reject unknown keys in `server/config.toml` (`deny_unknown_fields`). If you add `allowUnsafeProtocol` (even `= false`) to `server/config.toml`, remove that line before downgrading to a previous version.
+
+### Patch Changes
+
+- [#1508](https://github.com/thisnick/agent-wechat/pull/1508) [`a4c135e`](https://github.com/thisnick/agent-wechat/commit/a4c135e80d4753ba52255ea00a9188bee5aa6d66) Thanks [@thisnick](https://github.com/thisnick)! - Fix direct video call orientation for desktop peers and improve virtual-frame orientation handling:
+  - Send upright (`0°`) video with wire orientation code `2` on direct calls when the server's negotiated capability rotation parameter indicates a desktop peer (`1`), while keeping the existing 90° CCW pixels and wire orientation code `1` for mobile peers, unknown/default values, and conferences.
+  - Add call protocol v5 (compatible with v3 and v4 clients and daemons) with an optional `rotationDegrees` hint on outgoing video track formats so `wx`, the desktop app, and the browser UI encode directly in the target wire orientation without double-transcoding, while the daemon still rotates frames from older clients when needed.
+  - `wechat-protocol`: relax virtual-frame header detection to ignore `x_groups` and clear stale virtual-frame orientation across encoder restarts (including restarts moving the frame index back by 256 or more) only when the restarted media packet header carries an explicit display orientation (`1..=4`).
+  - `wechat-calls`: when `WX_CALL_VIDEO_TRACE=1` is enabled, trace incoming virtual-frame orientation packets, mid-call frame orientation transitions, server capability rotation parameters, and incoming RUDP app-command version headers.
+
 ## 3.13.0
 
 ### Minor Changes

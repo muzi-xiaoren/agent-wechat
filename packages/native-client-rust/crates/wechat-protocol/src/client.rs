@@ -1,5 +1,5 @@
 #[path = "contact_requests.rs"]
-mod contact_requests;
+pub(crate) mod contact_requests;
 pub use contact_requests::*;
 #[path = "contact_privacy.rs"]
 mod contact_privacy;
@@ -24,7 +24,7 @@ mod prelogin;
 #[path = "revoke.rs"]
 mod revoke;
 #[path = "status_notify.rs"]
-mod status_notify;
+pub(crate) mod status_notify;
 use crate::errors::{Service, ServiceRejected};
 pub use crate::wire::{
     AddMessage, AppAttachChunk, AppAttachRequest, AvatarBytes, ContactLookup, ContactRecord,

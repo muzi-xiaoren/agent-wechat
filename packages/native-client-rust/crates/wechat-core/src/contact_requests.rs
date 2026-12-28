@@ -7,6 +7,11 @@ use std::collections::BTreeSet;
 use wechat_profile::{ContactRequestMessage, ContactRequestProjection, StagedContactRequest};
 use wechat_protocol::{AcceptContactRequest, ContactRequestTarget, ContactRpc, SendContactRequest};
 
+#[path = "contact_clawbot.rs"]
+mod clawbot;
+#[cfg(test)]
+#[path = "contact_mutation_tests.rs"]
+mod contact_mutation_tests;
 #[path = "contact_mutation_finish.rs"]
 mod finish;
 #[path = "contact_label_edits.rs"]
@@ -30,7 +35,7 @@ pub use mutation::ContactUpdate;
 use mutation::{Attempt, Receipts};
 pub use notes::ContactRemarkImage;
 pub(crate) use wecom::is_wecom;
-pub(super) use wecom_edits::wecom_chat_setting;
+pub(super) use wecom_edits::contact_chat_setting;
 pub(crate) use wecom_edits::ContactFlag;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -130,6 +135,7 @@ impl Core {
         own: Option<&str>,
         reader: &wechat_profile::ProfileReader,
         contacts: &mut [Value],
+        saved: &BTreeMap<String, wechat_profile::Contact>,
     ) -> Result<()> {
         if !contacts
             .iter()
@@ -158,13 +164,13 @@ impl Core {
                 item["privacyUnavailable"] = json!("profile_identity_unavailable");
                 continue;
             };
-            let contact = reader.contact(id)?;
-            if ordinary_privacy_contact(&contact, own).is_err() {
+            let contact = saved.get(id).context("contact row missing")?;
+            if ordinary_privacy_contact(contact, own).is_err() {
                 item["privacyUnavailable"] = json!("ordinary_contact_required");
                 // A WeCom contact has no privacy settings, but its remark can
                 // be edited against this version of its flags.
                 if wecom::is_wecom(id) {
-                    if let Ok(snapshot) = canonical_privacy(account, id, &contact) {
+                    if let Ok(snapshot) = canonical_privacy(account, id, contact) {
                         item["privacyVersion"] = json!(snapshot.version);
                     }
                 }
@@ -178,7 +184,7 @@ impl Core {
                 item["privacyPending"] = json!(true);
                 continue;
             }
-            match canonical_privacy(account, id, &contact) {
+            match canonical_privacy(account, id, contact) {
                 Ok(snapshot) => {
                     item["privacy"] = serde_json::to_value(snapshot.privacy)?;
                     item["privacyVersion"] = json!(snapshot.version);
@@ -281,8 +287,10 @@ impl Core {
         ) || matches!(
             // An ordinary star or block copies the whole flag word too.
             action,
-            ContactMutation::SetContactFlag { username, .. } if !is_wecom(username)
-        ) {
+            ContactMutation::SetContactFlag { username, .. }
+                if !is_wecom(username) && !wechat_protocol::clawbot::is_clawbot_chat(username)
+        ) || matches!(action, ContactMutation::SetOfficialAccountStar { .. })
+        {
             ensure!(
                 !self
                     .store
@@ -293,7 +301,7 @@ impl Core {
         Ok(())
     }
 
-    fn ensure_no_active_contact_privacy(
+    pub(crate) fn ensure_no_active_contact_privacy(
         &self,
         account: &str,
         username: &str,
@@ -318,9 +326,13 @@ impl Core {
                 ContactMutation::UpdatePrivacy { username, .. }
                 | ContactMutation::UpdateRemark { username, .. } => Some(username.as_str()),
                 // An ordinary star or block also copies the whole flag word.
-                ContactMutation::SetContactFlag { username, .. } if !is_wecom(username) => {
+                ContactMutation::SetContactFlag { username, .. }
+                    if !is_wecom(username)
+                        && !wechat_protocol::clawbot::is_clawbot_chat(username) =>
+                {
                     Some(username.as_str())
                 }
+                ContactMutation::SetOfficialAccountStar { username, .. } => Some(username.as_str()),
                 ContactMutation::SendRequest {
                     privacy: Some(_), ..
                 }

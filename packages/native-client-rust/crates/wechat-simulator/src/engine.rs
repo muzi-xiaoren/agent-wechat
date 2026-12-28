@@ -28,14 +28,22 @@ mod inbound;
 mod media;
 #[path = "moments_engine.rs"]
 mod moments;
+#[path = "official_accounts_engine.rs"]
+mod official_accounts;
 #[path = "own_profile_engine.rs"]
 mod own_profile;
 #[path = "pat_engine.rs"]
 mod pats;
+#[path = "raw_rpc_engine.rs"]
+mod raw_rpc;
 #[path = "red_packet_engine.rs"]
 mod red_packets;
 #[path = "session_marks_engine.rs"]
 mod session_marks;
+#[path = "text_status_engine.rs"]
+mod text_status;
+#[path = "typing_engine.rs"]
+mod typing;
 
 /// This database is synthetic remote state, never the hub's registry/profile.
 pub struct Engine {
@@ -99,6 +107,8 @@ impl Engine {
         INSERT OR IGNORE INTO groups(account,room,name,members) SELECT account,room,name,members FROM group_creations;")?;
         moments::create(&db)?;
         own_profile::create(&db)?;
+        raw_rpc::create(&db)?;
+        text_status::create(&db)?;
         contacts::create(&db)?;
         favorites::create(&db)?;
         red_packets::init(&db)?;
@@ -188,6 +198,14 @@ impl Engine {
             Request::ContactMutation { session, request } => Ok(serde_json::to_value(
                 contacts::mutate(&mut db, &session, &request)?,
             )?),
+            Request::RawRpc {
+                session, cgi, path, ..
+            } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(raw_rpc::handle(
+                    &db, &session, cgi, &path,
+                )?)?)
+            }
             Request::GroupDetail { session, room } => {
                 check_session(&db, &session)?;
                 validate_destination(&db, &session.account, &room)?;
@@ -211,6 +229,27 @@ impl Engine {
                 Ok(serde_json::to_value(own_profile::get_profile_raw(
                     &db,
                     &session.account,
+                )?)?)
+            }
+            Request::SyncOfficialAccountAttributes {
+                session,
+                username,
+                last_attr_version,
+            } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(official_accounts::sync_attributes(
+                    &username,
+                    &last_attr_version,
+                )?)?)
+            }
+            Request::OfficialAccountNotices {
+                session,
+                username,
+                action,
+            } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(official_accounts::notices(
+                    &username, action,
                 )?)?)
             }
             Request::OwnProfileOplog { session, ops } => {
@@ -262,6 +301,31 @@ impl Engine {
                     &session.account,
                     &cover_bytes,
                 )?)?)
+            }
+            Request::TextStatusIcons { session } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(text_status::icons())?)
+            }
+            Request::TextStatusHistories { session, limit } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(text_status::histories(
+                    &db,
+                    &session.account,
+                    limit,
+                )?)?)
+            }
+            Request::PublishTextStatus { session, input } => {
+                check_session(&db, &session)?;
+                Ok(serde_json::to_value(text_status::publish(
+                    &db,
+                    &session.account,
+                    &input,
+                )?)?)
+            }
+            Request::ClearTextStatus { session, status_id } => {
+                check_session(&db, &session)?;
+                text_status::clear(&db, &session.account, &status_id)?;
+                Ok(Value::Null)
             }
             Request::Room { session, room } => {
                 check_session(&db, &session)?;
@@ -347,12 +411,12 @@ impl Engine {
                 session,
                 synckey,
                 scene: _,
-            } => sync_typing_tickets_rpc(&db, &session, synckey),
+            } => typing::sync_tickets(&db, &session, synckey),
             Request::SendTyping {
                 session,
                 receiver,
                 status,
-            } => send_typing_rpc(&db, &session, &receiver, status),
+            } => typing::send(&db, &session, &receiver, status),
             Request::StartLogin {
                 account,
                 device,
@@ -445,6 +509,7 @@ impl Engine {
                 Ok(serde_json::to_value(SendReply {
                     accepted: true,
                     server_id: None,
+                    service_code: 0,
                 })?)
             }
             Request::Heartbeat { session, cursor } => {
@@ -590,6 +655,7 @@ impl Engine {
                     return Ok(serde_json::to_value(SendReply {
                         accepted,
                         server_id,
+                        service_code: if accepted { 0 } else { -1 },
                     })?);
                 }
                 let tx = db.transaction()?;
@@ -602,7 +668,7 @@ impl Engine {
                     "UPDATE accounts SET fault='none' WHERE id=?1",
                     [&session.account],
                 )?;
-                let accepted = fault != "reject";
+                let (accepted, service_code) = inbound::parse_send_fault(&fault);
                 let server_id = if accepted {
                     let (sid, _) = store_message(
                         &tx,
@@ -633,6 +699,7 @@ impl Engine {
                 Ok(serde_json::to_value(SendReply {
                     accepted,
                     server_id,
+                    service_code,
                 })?)
             }
             Request::SendPat {
@@ -688,6 +755,7 @@ impl Engine {
                     return Ok(serde_json::to_value(SendReply {
                         accepted,
                         server_id,
+                        service_code: if accepted { 0 } else { -1 },
                     })?);
                 }
                 let tx = db.transaction()?;
@@ -700,7 +768,7 @@ impl Engine {
                     "UPDATE accounts SET fault='none' WHERE id=?1",
                     [&session.account],
                 )?;
-                let accepted = fault != "reject";
+                let (accepted, service_code) = inbound::parse_send_fault(&fault);
                 let server_id = if accepted {
                     let stored_xml = if content.trim_start().starts_with("<msg") {
                         content.clone()
@@ -731,6 +799,7 @@ impl Engine {
                 Ok(serde_json::to_value(SendReply {
                     accepted,
                     server_id,
+                    service_code,
                 })?)
             }
             Request::Poll { session, after } => {
@@ -897,42 +966,12 @@ impl Engine {
                 tx.commit()?;
             }
             Control::SeedGroups { account, count } => {
-                ensure!((1..=200).contains(&count), "invalid_group_seed_count");
-                seed(&mut db, &account)?;
-                let tx = db.transaction()?;
-                let existing: u64 = tx.query_row(
-                    "SELECT COUNT(*) FROM groups WHERE account=?1",
-                    [&account],
-                    |r| r.get(0),
-                )?;
-                let members = serde_json::to_string(&["sim_mei", "sim_daniel"])?;
-                let mut rooms = Vec::with_capacity(count as usize);
-                for offset in 1..=u64::from(count) {
-                    let number = existing + offset;
-                    let room = format!("simseed_{number:04}@chatroom");
-                    let name = format!("Seeded group {number}");
-                    // Version 2 emits member (53) and detail (64) version signals so
-                    // the hub queues a background refresh after projecting the sync record.
-                    tx.execute(
-                        "INSERT INTO groups(account,room,name,members,version) VALUES(?1,?2,?3,?4,2)",
-                        params![account, room, name, members],
-                    )?;
-                    append(
-                        &tx,
-                        &account,
-                        &SyncCommand {
-                            id: 2,
-                            payload: groups::contact(&tx, &account, &room)?,
-                        },
-                    )?;
-                    rooms.push(room);
-                }
-                notify(&tx, &account, 1)?;
-                tx.commit()?;
-                return Ok(json!({"ok":true,"clock":clock(&db)?,"groups":rooms}));
+                return groups::seed_groups(&mut db, &account, count);
             }
-            Control::SeedWecom { account } => {
-                return contacts::openim::seed_contact(&mut db, &account);
+            Control::SeedWecom { .. }
+            | Control::SeedOfficialAccounts { .. }
+            | Control::SeedClawbot { .. } => {
+                return contacts::seed_fixture(&mut db, control);
             }
             Control::MetadataFault {
                 account,
@@ -1070,18 +1109,18 @@ impl Engine {
                     }
                 };
             }
-            Control::SendFault { account, fault } => {
+            Control::SendFault {
+                account,
+                fault,
+                service_code,
+            } => {
                 seed(&mut db, &account)?;
                 db.execute(
                     "UPDATE accounts SET fault=?2 WHERE id=?1",
-                    params![
-                        account,
-                        serde_json::to_value(fault)?
-                            .as_str()
-                            .context("invalid_fault")?
-                    ],
+                    params![account, inbound::encode_send_fault(fault, service_code)?],
                 )?;
             }
+            Control::GroupNotice(notice) => return groups::deliver_notice(&mut db, &notice),
             Control::Revoke { account } => {
                 db.execute(
                     "UPDATE accounts SET revoked=1,generation=generation+1 WHERE id=?1",
@@ -1164,6 +1203,11 @@ impl Engine {
                 notify(&tx, &account, 1)?;
                 tx.commit()?;
             }
+            control @ (Control::RawRpcRule { .. }
+            | Control::RawSyncCommand { .. }
+            | Control::RawInboundMessage { .. }) => {
+                raw_rpc::handle_control(&mut db, control)?;
+            }
         }
         Ok(json!({"ok":true,"clock":clock(&db)?}))
     }
@@ -1235,57 +1279,6 @@ fn validate_peer(peer: &str) -> Result<()> {
     );
     Ok(())
 }
-
-fn sync_typing_tickets_rpc(db: &Connection, session: &Session, synckey: u64) -> Result<Value> {
-    check_session(db, session)?;
-    let items = if synckey == 0 {
-        ["sim_mei", "sim_daniel"]
-            .into_iter()
-            .map(|peer| {
-                let mut ticket = vec![0x5a; 129];
-                let name = peer.as_bytes();
-                ticket[..name.len()].copy_from_slice(name);
-                wechat_protocol::typing::TypingTicketItem {
-                    username: peer.to_owned(),
-                    ticket,
-                    sub_type: 0,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(serde_json::to_value(
-        wechat_protocol::typing::TypingTicketSyncReply {
-            continue_flag: 0,
-            synckey: synckey.max(1),
-            reset: false,
-            items,
-        },
-    )?)
-}
-
-fn send_typing_rpc(
-    db: &Connection,
-    session: &Session,
-    receiver: &str,
-    status: wechat_protocol::typing::TypingStatus,
-) -> Result<Value> {
-    check_session(db, session)?;
-    ensure!(
-        matches!(receiver, "sim_mei" | "sim_daniel"),
-        "unknown_synthetic_peer"
-    );
-    let status_text = serde_json::to_value(status)?
-        .as_str()
-        .unwrap_or("typing")
-        .to_owned();
-    db.execute(
-        "INSERT INTO typing_events(account, receiver, status) VALUES(?1, ?2, ?3)",
-        params![session.account, receiver, status_text],
-    )?;
-    Ok(json!({ "accepted": true }))
-}
 /// A message a group receives names its sender in a `username:\n` prefix, as WeChat
 /// delivers it; an unprefixed group message cannot be attributed and stalls the
 /// hub's projection. Direct conversations take no sender.
@@ -1306,7 +1299,7 @@ fn group_envelope(
     Ok(format!("{sender}:\n"))
 }
 fn validate_destination(db: &Connection, account: &str, peer: &str) -> Result<()> {
-    if validate_peer(peer).is_ok() || contacts::openim::is_contact(db, account, peer)? {
+    if validate_peer(peer).is_ok() || contacts::is_seeded_peer(db, account, peer)? {
         return Ok(());
     }
     ensure!(
@@ -1319,7 +1312,7 @@ fn validate_destination(db: &Connection, account: &str, peer: &str) -> Result<()
     );
     Ok(())
 }
-fn clock(db: &Connection) -> Result<u32> {
+pub(super) fn clock(db: &Connection) -> Result<u32> {
     Ok(db.query_row("SELECT value FROM meta WHERE key='clock'", [], |r| r.get(0))?)
 }
 fn head(db: &Connection, account: &str) -> Result<u64> {
@@ -1329,7 +1322,7 @@ fn head(db: &Connection, account: &str) -> Result<u64> {
         |r| r.get(0),
     )?)
 }
-fn notify(db: &Connection, account: &str, count: u32) -> Result<()> {
+pub(super) fn notify(db: &Connection, account: &str, count: u32) -> Result<()> {
     ensure!(
         db.execute(
             "UPDATE accounts SET notification=notification+?2 WHERE id=?1",
@@ -1348,7 +1341,7 @@ fn take_metadata_fault(db: &Connection, account: &str, kind: MetadataKind) -> Re
     ensure!(taken == 0, "simulated_metadata_unavailable");
     Ok(())
 }
-fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
+pub(super) fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
     let next = head(db, account)? + 1;
     db.execute(
         "INSERT INTO changes VALUES(?1,?2,?3)",
@@ -1356,7 +1349,7 @@ fn append(db: &Connection, account: &str, command: &SyncCommand) -> Result<()> {
     )?;
     Ok(())
 }
-fn store_message(
+pub(super) fn store_message(
     db: &Connection,
     account: &str,
     kind: u32,
@@ -1381,7 +1374,7 @@ fn store_message(
     )?;
     Ok((sid, command))
 }
-fn seed(db: &mut Connection, account: &str) -> Result<()> {
+pub(super) fn seed(db: &mut Connection, account: &str) -> Result<()> {
     validate_account(account)?;
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",

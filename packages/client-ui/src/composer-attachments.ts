@@ -1,4 +1,4 @@
-import { NATIVE_MAX_ORDINARY_SOURCE_BYTES, NATIVE_MAX_SOURCE_BYTES, NATIVE_MAX_VIDEO_SOURCE_BYTES } from "@agent-wechat/shared";
+import { isClawBotChat, NATIVE_MAX_ORDINARY_SOURCE_BYTES, NATIVE_MAX_SOURCE_BYTES, NATIVE_MAX_VIDEO_SOURCE_BYTES } from "@agent-wechat/shared";
 import { formatLocale, t } from "./i18n.ts";
 
 export type AttachmentKind = "image" | "video" | "file";
@@ -12,9 +12,10 @@ export function attachmentSourceLimit(kind: AttachmentKind): number {
 }
 
 /** Older hubs without per-kind limits retain the conservative ordinary limit. */
-export function accountAttachmentLimits(capabilities: Record<string, unknown>): AttachmentLimits {
+export function accountAttachmentLimits(capabilities: Record<string, unknown>, threadId?: string | null): AttachmentLimits {
   const advertised = capabilities.mediaSendMaxBytes as Partial<AttachmentLimits> | undefined;
   const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
+  const clawBot = isClawBotChat(threadId);
   return Object.fromEntries(
     (["image", "video", "file"] as const).map((kind) => {
       const limit = advertised?.[kind];
@@ -24,6 +25,7 @@ export function accountAttachmentLimits(capabilities: Record<string, unknown>): 
           attachmentSourceLimit(kind),
           positive(limit) ? limit : NATIVE_MAX_ORDINARY_SOURCE_BYTES,
           positive(capabilities.mediaUploadMaxBytes) ? capabilities.mediaUploadMaxBytes : NATIVE_MAX_ORDINARY_SOURCE_BYTES,
+          clawBot && kind === "file" ? NATIVE_MAX_ORDINARY_SOURCE_BYTES : Infinity,
         ),
       ];
     }),

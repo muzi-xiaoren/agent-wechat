@@ -15,6 +15,7 @@ mod channels_stream;
 mod computer_name;
 mod contact_cards;
 mod contact_profile;
+mod search_text;
 mod video_stream;
 pub use contact_cards::ContactCardSendRequest;
 pub use contact_profile::{ContactRegion, ContactSource, ContactSourceKind};
@@ -26,7 +27,11 @@ pub use downloads::{
     DownloadPackaging, DownloadQuality, DownloadVariant, MessageDownload, MessageDownloadContent,
     MessageDownloadItem, MessageDownloadPreview, MessageDownloadRequest, MessageDownloadSummary,
 };
+mod due_reminders;
+pub use due_reminders::DueMessageReminder;
 mod chat_history;
+#[cfg(test)]
+mod due_reminders_tests;
 pub use chat_history::{ChatHistory, ChatHistoryItem, ChatHistoryItemKind, ChatHistoryUnavailable};
 mod event_payloads;
 pub use event_payloads::*;
@@ -65,13 +70,20 @@ pub use media::{preview_account_trim_offline, trim_account_store_offline};
 mod media_handle;
 pub use media_handle::MediaAccount;
 mod message_enrichment;
+mod message_search;
+pub use message_search::{MAX_MESSAGE_SEARCH_SCAN_BYTES, MAX_MESSAGE_SEARCH_SCAN_ROWS};
 mod message_summary;
 mod message_summary_text;
 pub use message_summary::{
     CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, GroupNoteEntry, MessageSummary,
-    RedPacketScene, RedPacketStatus, SplitBillInvolvement, TransferStatus,
+    OfficialAccountArticleItem, RedPacketScene, RedPacketStatus, SplitBillInvolvement,
+    TemplateNotificationField, TransferStatus,
 };
 mod mention_send;
+#[cfg(test)]
+mod mini_program_card_tests;
+mod mini_program_cards;
+pub use mini_program_cards::MiniProgramCard;
 mod mini_programs;
 pub use mini_programs::{
     MiniProgram, MiniProgramDomains, MiniProgramPackage, MiniProgramRelease, MiniProgramSubpackage,
@@ -101,7 +113,26 @@ pub use moments_post_types::*;
 pub use moments_types::*;
 pub mod moments_upstream;
 mod moments_view;
+mod official_account_manage;
+mod official_account_menus;
+mod official_account_messages;
+mod official_account_search;
+mod official_account_types;
+mod official_accounts;
 pub use mention_send::{TextMentionPosition, TextMentions};
+pub use official_account_manage::{
+    FollowOfficialAccountRequest, OfficialAccountSearchRequest, OfficialAccountSearchResult,
+    OfficialAccountStarRequest,
+};
+pub use official_account_menus::{
+    OfficialAccountMenu, OfficialAccountMenuClickRequest, OfficialAccountNoticeTemplate,
+    OfficialAccountNotices,
+};
+pub use official_accounts::{
+    OfficialAccount, OfficialAccountFeed, OfficialAccountFeedItem, OfficialAccountFeedQuery,
+    OfficialAccountKind, OfficialAccountList, OfficialAccountMenuItem, OfficialAccountMenuItemKind,
+    OfficialAccountSubMenuItem, OfficialAccountsQuery,
+};
 /// Official `htmlid` value marking a Favorites note's HTML/Markdown body entry.
 pub use wechat_protocol::favorites::NOTE_BODY_HTML_ID as FAVORITE_NOTE_BODY_HTML_ID;
 /// Official per-file size limit for Favorites notes (200 MiB).
@@ -121,9 +152,36 @@ mod native_compat_tests;
 mod own_profile;
 mod own_profile_types;
 mod pagination;
+mod text_status_types;
+mod unsafe_projections_types;
+mod unsafe_pushes_types;
+mod unsafe_rpc_types;
 pub use own_profile::{
     OwnCoverImage, OwnProfileCover, OwnProfileGender, OwnProfilePatchInput, OwnProfileRegion,
     OwnProfileView, OwnQrCodeStyle, OwnQrImage,
+};
+pub use text_status_types::{
+    OwnTextStatus, OwnTextStatusClearResult, OwnTextStatusView, SetOwnTextStatusInput,
+    TextStatusIcon, TextStatusIconCatalog, TextStatusIconGroup, TextStatusVisibility,
+    CUSTOM_TEXT_STATUS_ICON_ID, MAX_CUSTOM_ICON_LABEL_UNITS,
+};
+pub use unsafe_projections_types::{
+    UnsafeMessageProjectionRequest, UnsafeMessageProjectionResponse,
+    UnsafeMessageProjectionUndoResponse, ALLOWED_UNSAFE_PROJECTION_MESSAGE_TYPES,
+    MAX_UNSAFE_PROJECTION_CONTENT_BYTES, MAX_UNSAFE_PROJECTION_PUSH_ID_BYTES,
+    MAX_UNSAFE_PROJECTION_SOURCE_BYTES, MAX_UNSAFE_PROJECTION_SUMMARY_BYTES, UNSAFE_LOCAL_ORIGIN,
+};
+pub use unsafe_pushes_types::{
+    UnsafeMessageRawResponse, UnsafePushAckOutcome, UnsafePushAckRequest, UnsafePushAckResponse,
+    UnsafePushDetailResponse, UnsafePushItem, UnsafePushItemState, UnsafePushListQuery,
+    UnsafePushListResponse, UnsafePushSource, UnsafePushState, UnsafePushStreamBatch,
+    UnsafePushStreamCaughtUp, UnsafePushStreamEvent, UnsafePushStreamHello,
+    MAX_UNSAFE_PUSH_SSE_INLINE_BYTES,
+};
+pub use unsafe_rpc_types::{
+    UnsafeRpcAlreadySubmitted, UnsafeRpcBaseRequestMode, UnsafeRpcEnvelopeRejected,
+    UnsafeRpcPriorState, UnsafeRpcRequest, UnsafeRpcResponse, UnsafeRpcTransport,
+    DEFAULT_UNSAFE_RPC_TIMEOUT_SECONDS,
 };
 /// Prepared Moments cover thumbnail and full-resolution image pair.
 pub use wechat_media::PreparedMomentsCover;
@@ -163,6 +221,8 @@ pub use sticker_types::*;
 mod message_sessions;
 mod recall_evidence;
 mod recalls;
+mod system_notices;
+mod template_notices;
 mod thread_summaries;
 mod thread_unread;
 pub use thread_unread::{ThreadUnreadMark, ThreadUnreadSyncState};

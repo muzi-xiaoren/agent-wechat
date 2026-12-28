@@ -26,10 +26,15 @@ pub(crate) fn all_routes() -> impl Iterator<Item = &'static Route> {
         .chain(crate::contact_labels::ROUTES)
         .chain(crate::contact_remark_image::ROUTES)
         .chain(crate::own_profile::ROUTES)
+        .chain(crate::text_status::ROUTES)
         .chain(crate::mini_programs::ROUTES)
+        .chain(crate::official_accounts::ROUTES)
         .chain(crate::message_reminders::ROUTES)
         .chain(crate::message_translations::ROUTES)
         .chain(crate::voice_transcripts::ROUTES)
+        .chain(crate::unsafe_projections::ROUTES)
+        .chain(crate::unsafe_pushes::ROUTES)
+        .chain(crate::unsafe_rpc::ROUTES)
 }
 pub(crate) const ROUTES: &[Route] = &[
     Route {method:"POST",path:"/v1/accounts/{a}/search/contacts",id:"searchContacts",tag:"contacts",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::Type("NativeContactSearchRequest"),query:Body::None,response:Body::Type("NativeContactSearch"),status:200,sdk:&[("response","NativeContactSearch")],summary:"Discover a person on WeChat and return an opaque send reference."},
@@ -45,7 +50,20 @@ pub(crate) const ROUTES: &[Route] = &[
     Route {method:"PUT",path:"/v1/accounts/{a}/sticker-packs/{id}/membership",id:"addStickerPack",tag:"stickers",scope:Scope::One("send"),idempotency:Idempotency::Required,request:Body::Type("StickerPackMembershipRequest"),query:Body::None,response:Body::Type("MediaJob"),status:202,sdk:&[("response","MediaJob")],summary:"Establish eligible-free pack membership, independently of content acquisition."},
     Route {method:"DELETE",path:"/v1/accounts/{a}/sticker-packs/{id}/membership",id:"removeStickerPack",tag:"stickers",scope:Scope::One("send"),idempotency:Idempotency::Required,request:Body::None,query:Body::None,response:Body::Type("MediaJob"),status:202,sdk:&[("response","MediaJob")],summary:"Remove account membership and reconcile canonical pack storage asynchronously."},
 
-    Route {method:"GET",path:"/v1/accounts/{a}/favorites",id:"favorites",tag:"favorites",scope:Scope::One("read"),idempotency:Idempotency::No,request:Body::None,query:Body::Type("FavoriteQuery"),response:Body::Type("FavoriteList"),status:200,sdk:&[("response","FavoriteList")],summary:"List saved favorites, newest change first. Reading the first page also starts reading changes from WeChat in the background."},
+    Route {
+        method: "GET",
+        path: "/v1/accounts/{a}/favorites",
+        id: "favorites",
+        tag: "favorites",
+        scope: Scope::One("read"),
+        idempotency: Idempotency::No,
+        request: Body::None,
+        query: Body::Type("FavoriteQuery"),
+        response: Body::Type("FavoriteList"),
+        status: 200,
+        sdk: &[("response", "FavoriteList")],
+        summary: "List saved favorites, newest change first, or search saved favorites locally with search without syncing from WeChat. Without search, reading the first page also starts reading changes from WeChat in the background.",
+    },
     Route {
         method: "POST",
         path: "/v1/accounts/{a}/favorites",
@@ -475,7 +493,7 @@ pub(crate) const ROUTES: &[Route] = &[
         path: "/v1/accounts/{a}/account-operations/{id}",
         id: "getAccountOperation",
         tag: "accounts",
-        scope: Scope::Depends { roles: &[], note: "Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin." },
+        scope: Scope::Depends { roles: &[], note: "Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin." },
         idempotency: Idempotency::No,
         request: Body::None,
         query: Body::None,
@@ -489,7 +507,7 @@ pub(crate) const ROUTES: &[Route] = &[
         path: "/v1/accounts/{a}/account-operations/{id}",
         id: "cancelAccountOperation",
         tag: "accounts",
-        scope: Scope::Depends { roles: &[], note: "Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment and moment_post need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin." },
+        scope: Scope::Depends { roles: &[], note: "Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall, moment_comment, moment_post, and contact_mutation for Official Account menu clicks need send; message_forward needs read and send; sync and metadata need read; every other kind needs admin." },
         idempotency: Idempotency::No,
         request: Body::None,
         query: Body::None,
@@ -720,7 +738,7 @@ pub(crate) const ROUTES: &[Route] = &[
         scope: Scope::One("read"),
         idempotency: Idempotency::No,
         request: Body::None,
-        query: Body::None,
+        query: Body::Type("MessageArticleQuery"),
         response: Body::Type("MessageArticle"),
         status: 200,
         sdk: &[("response", "MessageArticle")],

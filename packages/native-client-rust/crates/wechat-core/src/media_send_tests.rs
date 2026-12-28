@@ -46,7 +46,19 @@ pub(in crate::media) struct HeldCdn {
     released: (Mutex<bool>, Condvar),
     /// The bytes every upload reads back as and every download returns.
     stored: Vec<u8>,
-    uploads: AtomicUsize,
+    pub(in crate::media) uploads: AtomicUsize,
+    /// Total calls to `media_transport_route`.
+    pub(in crate::media) routes: AtomicUsize,
+    /// How many sends still find the CDN unreachable before they upload anything.
+    pub(in crate::media) unreachable: AtomicUsize,
+    /// How many CDN readback downloads still fail with `transport_unavailable`.
+    pub(in crate::media) failing_downloads: AtomicUsize,
+    /// How many CDN uploads still fail with `transport_unavailable`.
+    pub(in crate::media) failing_uploads: AtomicUsize,
+    /// How many message submissions still fail with `transport_unavailable`.
+    pub(in crate::media) failing_submits: AtomicUsize,
+    /// Total calls to `submit_media`, including failed ones.
+    pub(in crate::media) submit_calls: AtomicUsize,
     downloads: AtomicUsize,
     /// Downloads written to a sink as they arrive.
     streams: AtomicUsize,
@@ -128,6 +140,14 @@ impl MediaTransport for HeldTransport {
     ) -> Result<DownloadedMedia> {
         self.0.downloads.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Readback, "download")?;
+        let ok = self
+            .0
+            .failing_downloads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         Ok(self.0.downloaded(descriptor))
     }
     fn download_to(
@@ -139,6 +159,14 @@ impl MediaTransport for HeldTransport {
         self.0.downloads.fetch_add(1, Ordering::SeqCst);
         self.0.streams.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Readback, "download_to")?;
+        let ok = self
+            .0
+            .failing_downloads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         let (bytes, receipt) = self.0.downloaded(descriptor).into_parts();
         std::io::Write::write_all(sink, &bytes)?;
         Ok(receipt)
@@ -150,6 +178,14 @@ impl MediaTransport for HeldTransport {
     ) -> Result<UploadedMedia> {
         self.0.uploads.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Upload, "upload")?;
+        let ok = self
+            .0
+            .failing_uploads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         Ok(self.0.uploaded(MediaQuality::File, "file"))
     }
     fn upload_image(
@@ -159,6 +195,14 @@ impl MediaTransport for HeldTransport {
     ) -> Result<UploadedImage> {
         self.0.uploads.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Upload, "upload_image")?;
+        let ok = self
+            .0
+            .failing_uploads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         Ok(UploadedImage {
             original: Some(self.0.uploaded(MediaQuality::Original, "original")),
             standard: self.0.uploaded(MediaQuality::Standard, "standard"),
@@ -172,6 +216,14 @@ impl MediaTransport for HeldTransport {
     ) -> Result<UploadedImage> {
         self.0.uploads.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Upload, "upload_image")?;
+        let ok = self
+            .0
+            .failing_uploads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         Ok(UploadedImage {
             original: None,
             standard: self.0.uploaded(MediaQuality::Standard, "standard"),
@@ -185,6 +237,14 @@ impl MediaTransport for HeldTransport {
     ) -> Result<UploadedVideo> {
         self.0.uploads.fetch_add(1, Ordering::SeqCst);
         self.0.transfer(Hold::Upload, "upload_video")?;
+        let ok = self
+            .0
+            .failing_uploads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         Ok(UploadedVideo {
             video: self.0.uploaded(MediaQuality::Video, "video"),
             thumbnail: self.0.uploaded(MediaQuality::Thumbnail, "video-thumbnail"),
@@ -221,6 +281,14 @@ impl Upstream for Arc<HeldCdn> {
         _: &mut wechat_protocol::AccountState,
         _: Option<LargeCdnRoute>,
     ) -> Result<Box<dyn MediaTransport>> {
+        self.routes.fetch_add(1, Ordering::SeqCst);
+        let reached = self
+            .unreachable
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(reached, codes::TRANSPORT_UNAVAILABLE);
         Ok(Box::new(HeldTransport(self.clone())))
     }
     fn submit_media(
@@ -228,6 +296,14 @@ impl Upstream for Arc<HeldCdn> {
         state: &mut wechat_protocol::AccountState,
         submission: MediaSubmission<'_>,
     ) -> Result<MediaSendResult> {
+        self.submit_calls.fetch_add(1, Ordering::SeqCst);
+        let ok = self
+            .failing_submits
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err();
+        ensure!(ok, codes::TRANSPORT_UNAVAILABLE);
         self.submitted.lock().unwrap().push(state.cookie.clone());
         self.sent
             .lock()
@@ -279,6 +355,12 @@ pub(in crate::media) fn connected(
         released: (Mutex::new(false), Condvar::new()),
         stored,
         uploads: AtomicUsize::new(0),
+        routes: AtomicUsize::new(0),
+        unreachable: AtomicUsize::new(0),
+        failing_downloads: AtomicUsize::new(0),
+        failing_uploads: AtomicUsize::new(0),
+        failing_submits: AtomicUsize::new(0),
+        submit_calls: AtomicUsize::new(0),
         downloads: AtomicUsize::new(0),
         streams: AtomicUsize::new(0),
         submitted: Mutex::new(vec![]),
@@ -588,4 +670,161 @@ async fn downloads_leave_the_account_lock_free_while_their_bytes_move() {
         assert_eq!(cdn.streams.load(Ordering::SeqCst), streams, "{what}");
         assert_lock_free(&core, &cdn, &what);
     }
+}
+
+#[test]
+fn finish_media_send_records_service_code_on_rejection_and_keeps_native_receipt() {
+    let (_dir, core, _cdn, _starts, id) = media_send(MediaKind::Image, None);
+    core.finish_media_send(
+        "one",
+        &id,
+        MediaSendResult {
+            status: SendStatus::Rejected,
+            service_code: -24,
+            server_message_id: None,
+            client_id_matches: Some(true),
+        },
+    )
+    .unwrap();
+    let job = core.media_job("one", &id).unwrap();
+    assert_eq!(job.state, "failed");
+    assert_eq!(job.result["serviceCode"], -24);
+    assert_eq!(job.result["nativeReceipt"]["serviceCode"], -24);
+    assert_eq!(job.result["nativeReceipt"]["status"], "rejected");
+
+    let (_dir2, core2, _cdn2, _starts2, id2) = media_send(MediaKind::File, None);
+    core2
+        .finish_media_send(
+            "one",
+            &id2,
+            MediaSendResult {
+                status: SendStatus::Rejected,
+                service_code: 0,
+                server_message_id: None,
+                client_id_matches: Some(true),
+            },
+        )
+        .unwrap();
+    let job2 = core2.media_job("one", &id2).unwrap();
+    assert_eq!(job2.state, "failed");
+    assert!(job2.result.get("serviceCode").is_none());
+}
+
+/// A voice note for a ClawBot chat is uploaded before it is sent; one for any
+/// other chat travels in the send itself.
+#[test]
+fn only_a_clawbot_voice_note_is_uploaded_first() {
+    for (thread, uploads) in [("bot@weclaw", 1), ("peer", 0)] {
+        let (_dir, core, cdn, _starts, id) = media_send(MediaKind::File, None);
+        let row = core.store.media_job("one", &id).unwrap();
+        let sealed = core
+            .vault
+            .open_record("one", &format!("media-job:{id}"), &row.payload)
+            .unwrap();
+        let mut plan: SendPlan = serde_json::from_slice(&sealed).unwrap();
+        plan.request.kind = MediaKind::Voice;
+        plan.request.thread_id = thread.into();
+        plan.voice.push(VoicePart {
+            client_id: "note".into(),
+            encoded: b"\x02#!SILK_V3 synthetic".to_vec(),
+            duration_ms: 1000,
+            status: send::VOICE_NOTE_PREPARED.into(),
+            server_id: None,
+        });
+        core.save_send_plan("one", &id, &plan).unwrap();
+        core.perform_media_send("one", &id).unwrap();
+        assert_eq!(cdn.uploads.load(Ordering::SeqCst), uploads, "{thread}");
+        assert_eq!(cdn.sent.lock().unwrap().len(), 1, "{thread}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clawbot_voice_upload_releases_account_lock_reuses_route_and_checks_fence() {
+    // 1. Two voice notes to a ClawBot chat release the account lock during upload
+    //    and resolve the CDN route only once across both chunks.
+    let (_dir, core, cdn, starts, id) = media_send(MediaKind::File, Some(Hold::Upload));
+    let mut plan = saved_plan(&core, &id);
+    plan.request.kind = MediaKind::Voice;
+    plan.request.thread_id = "bot@weclaw".into();
+    for idx in 0..2 {
+        plan.voice.push(VoicePart {
+            client_id: format!("note-{idx}"),
+            encoded: b"\x02#!SILK_V3 synthetic".to_vec(),
+            duration_ms: 1000,
+            status: send::VOICE_NOTE_PREPARED.into(),
+            server_id: None,
+        });
+    }
+    core.save_send_plan("one", &id, &plan).unwrap();
+    let worker = start_held(&core, &id, starts).await;
+    let writer = tokio::time::timeout(Duration::from_secs(5), core.lock_account("one"))
+        .await
+        .expect("clawbot voice upload must release the account lock")
+        .unwrap();
+    drop(writer);
+    cdn.release();
+    worker.await.unwrap().unwrap();
+    assert!(cdn.lock_held.lock().unwrap().is_empty());
+    assert_eq!(cdn.routes.load(Ordering::SeqCst), 1);
+    assert_eq!(cdn.uploads.load(Ordering::SeqCst), 2);
+    assert_eq!(cdn.sent.lock().unwrap().len(), 2);
+    assert_eq!(core.store.media_job("one", &id).unwrap().state, "accepted");
+
+    // 2. An authorization change during a ClawBot voice upload stops before submit.
+    let (_dir, core, cdn, starts, id) = media_send(MediaKind::File, Some(Hold::Upload));
+    let mut plan = saved_plan(&core, &id);
+    plan.request.kind = MediaKind::Voice;
+    plan.request.thread_id = "bot@weclaw".into();
+    plan.voice.push(VoicePart {
+        client_id: "note-fenced".into(),
+        encoded: b"\x02#!SILK_V3 synthetic".to_vec(),
+        duration_ms: 1000,
+        status: send::VOICE_NOTE_PREPARED.into(),
+        server_id: None,
+    });
+    core.save_send_plan("one", &id, &plan).unwrap();
+    let worker = start_held(&core, &id, starts).await;
+    change_account(&core, Change::Epoch);
+    cdn.release();
+    worker.await.unwrap().unwrap();
+    let row = core.store.media_job("one", &id).unwrap();
+    assert_eq!(row.state, "needs_review");
+    assert_eq!(
+        row.error_code.as_deref(),
+        Some("media_authorization_changed")
+    );
+    assert!(cdn.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn original_quality_video_to_clawbot_is_refused_before_queueing() {
+    let (_dir, core, _cdn, _starts) = connected(None, png(2));
+    let video = core
+        .upload_source(
+            "one",
+            "clip.mp4",
+            "video/mp4",
+            b"\0\0\0\x18ftypisomsynthetic",
+        )
+        .unwrap();
+    let request = |video_quality| MediaSendRequest {
+        thread_id: "bot@weclaw".into(),
+        kind: MediaKind::Video,
+        source_id: video.id.clone(),
+        standard_source_id: None,
+        thumbnail_source_id: None,
+        play_seconds: Some(3),
+        duration_ms: None,
+        video_quality: Some(video_quality),
+        image_quality: None,
+        quote: None,
+    };
+    let error = core
+        .check_media_send("one", request(VideoSendQuality::Original))
+        .err()
+        .expect("original video to ClawBot must be refused");
+    assert!(codes::CLAWBOT_SEND_UNSUPPORTED.is_in(&error), "{error:#}");
+    assert!(core
+        .check_media_send("one", request(VideoSendQuality::Normal))
+        .is_ok());
 }

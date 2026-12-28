@@ -40,8 +40,10 @@ export type ArticleProblem =
   | "not_article"
   /** The page has no article: removed, behind a verification page, or not reachable. */
   | "unavailable"
-  /** WeChat refused to open the page for this account, or blocked it. */
+  /** WeChat refused to open the page for this account. */
   | "refused"
+  /** WeChat redirected the read to its blocked-page notice. */
+  | "blocked"
   /** The account has to sign in again. */
   | "signed_out"
   /** The account's session can't be used right now. */
@@ -57,8 +59,9 @@ export function articleProblem(error: unknown): ArticleProblem {
     case "article_unavailable":
       return "unavailable";
     case "article_upstream_rejected":
-    case "article_blocked":
       return "refused";
+    case "article_blocked":
+      return "blocked";
     case "auth_required":
       return "signed_out";
     default:
@@ -68,7 +71,7 @@ export function articleProblem(error: unknown): ArticleProblem {
 
 /** The saved message, favorite, or Moments post whose article is read. */
 export type ArticleSource =
-  | { kind?: "message"; accountId: string; messageId: string }
+  | { kind?: "message"; accountId: string; messageId: string; itemIndex?: number }
   | { kind: "favorite"; accountId: string; favoriteId: number }
   | { kind: "moment"; accountId: string; momentId: string };
 
@@ -146,6 +149,9 @@ export class ArticleReader {
         );
       }
       return Promise.reject(new NativeApiError(404, "not_found"));
+    }
+    if (source.itemIndex != null) {
+      return this.client.messageArticle(source.accountId, source.messageId, { item: source.itemIndex, signal });
     }
     return this.client.messageArticle(source.accountId, source.messageId, signal);
   }

@@ -281,7 +281,9 @@ pub fn decrypt_cdn(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     aes_128_ecb_decrypt(key, encrypted)
 }
 
+/// Kind and quality of a media object transferred over WeChat's CDN.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum MediaQuality {
     Original,
@@ -290,6 +292,8 @@ pub enum MediaQuality {
     Video,
     File,
     LargeFile,
+    /// A voice note.
+    Voice,
 }
 impl MediaQuality {
     pub fn filetype(self) -> u32 {
@@ -300,6 +304,7 @@ impl MediaQuality {
             Self::Video => 4,
             Self::File => 5,
             Self::LargeFile => 7,
+            Self::Voice => 15,
         }
     }
 }
@@ -340,7 +345,10 @@ fn upload_plaintext_limit(kind: MediaQuality) -> usize {
         MediaQuality::File => MAX_CDN_TRANSFER_BYTES,
         MediaQuality::LargeFile => MAX_LARGE_FILE_BYTES,
         MediaQuality::Video => wechat_media::MAX_VIDEO_SOURCE_BYTES,
-        _ => MAX_NATIVE_UPLOAD_BYTES,
+        MediaQuality::Original
+        | MediaQuality::Standard
+        | MediaQuality::Thumbnail
+        | MediaQuality::Voice => MAX_NATIVE_UPLOAD_BYTES,
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -489,7 +497,8 @@ impl PreparedUpload {
                     MediaQuality::LargeFile,
                     MediaQuality::Original,
                     MediaQuality::Standard,
-                    MediaQuality::Video
+                    MediaQuality::Video,
+                    MediaQuality::Voice
                 ]
                 .contains(&kind),
             "Unsupported upload profile"
